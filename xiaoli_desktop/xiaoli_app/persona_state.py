@@ -277,8 +277,13 @@ def schedule_eval(bot, chat_id, reply_text):
     """回复完整发出后调用：节流过了就在后台线程做一次定量小调用。
 
     纯 API + 落盘，不碰微信窗口——可以安全地放后台线程（对齐 MemoryCompressor
-    的线程纪律）。失败静默：定量是增强不是闸门。"""
-    if not getattr(bot, "persona_state_enabled", False) or not chat_id:
+    的线程纪律）。失败静默：定量是增强不是闸门。
+
+    3.6.0 起同时服务关系状态层：persona 关、关系层开时也做这次调用（只产
+    rel_topics/rel_tone）；两者都开时同一次调用顺带产出，不新增成本。"""
+    persona_on = getattr(bot, "persona_state_enabled", False)
+    rel_on = getattr(bot, "relationship_enabled", False)
+    if (not persona_on and not rel_on) or not chat_id:
         return
     now = time.time()
     last = getattr(bot, "_persona_eval_at", None)
@@ -296,14 +301,19 @@ def schedule_eval(bot, chat_id, reply_text):
             for m in bot._get_history(chat_id)[-8:]:
                 role = "小漓" if m.get("role") == "assistant" else "用户"
                 hist.append(f"[{role}] {str(m.get('content') or '')[:200]}")
+            prompt = PERSONA_EVAL_PROMPT
+            if rel_on:
+                # 关系层搭乘段：同一次调用多产话题/基调两个字段
+                from xiaoli_app.relationship_store import REL_EVAL_SUFFIX
+                prompt += REL_EVAL_SUFFIX
             messages = [
-                {"role": "system", "content": PERSONA_EVAL_PROMPT},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": "最近对话：\n" + "\n".join(hist)},
             ]
             with bot._model_lock:
                 model = bot.chat_model or VISION_MODEL_DEFAULT
             payload = {"model": strip_model_prefix(model), "messages": messages,
-                       "max_tokens": 100, "temperature": 0.3}
+                       "max_tokens": 220, "temperature": 0.3}
             data = bot._post_chat_completions(
                 bot.api_url, {"Authorization": f"Bearer {bot.api_key}",
                               "Content-Type": "application/json"},
@@ -314,15 +324,26 @@ def schedule_eval(bot, chat_id, reply_text):
         except Exception as e:
             logger.debug(f"[状态层] 定量调用失败（保留旧状态）: {e}")
             return
-        mood, energy, trigger = parse_state_json(raw)
-        if mood is None and energy is None:
-            return
-        try:
-            _store(bot).set(chat_id, mood, energy, trigger)
-            logger.info(f"[状态层] {chat_id!r} mood={mood!r} energy={energy} "
-                        f"trigger={trigger!r}")
-        except Exception as e:
-            logger.debug(f"[状态层] 状态落盘失败: {e}")
+        if persona_on:
+            mood, energy, trigger = parse_state_json(raw)
+            if mood is not None or energy is not None:
+                try:
+                    _store(bot).set(chat_id, mood, energy, trigger)
+                    logger.info(f"[状态层] {chat_id!r} mood={mood!r} "
+                                f"energy={energy} trigger={trigger!r}")
+                except Exception as e:
+                    logger.debug(f"[状态层] 状态落盘失败: {e}")
+        if rel_on:
+            try:
+                from xiaoli_app.relationship_store import (parse_rel_json,
+                                                           apply_eval_for)
+                topics, tone = parse_rel_json(raw)
+                if topics or tone:
+                    apply_eval_for(bot, chat_id, topics, tone)
+                    logger.info(f"[关系层] {chat_id!r} 定量产出 "
+                                f"topics={topics} tone={tone!r}")
+            except Exception as e:
+                logger.debug(f"[关系层] 定量产出落盘失败: {e}")
 
     threading.Thread(target=worker, daemon=True,
                      name="xiaoli-persona-eval").start()

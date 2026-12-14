@@ -58,7 +58,8 @@ class WebContext:
                                        cfg.get("active_card_id", ""))
             if card:
                 try:
-                    eng.apply_role(card, cfg.get("providers"))
+                    eng.apply_role(card, cfg.get("providers"),
+                                   reply_style_rules=cfg.get("reply_style_rules"))
                 except Exception:
                     pass
         return cfg

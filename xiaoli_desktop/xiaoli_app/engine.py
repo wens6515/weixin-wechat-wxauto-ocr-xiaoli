@@ -154,11 +154,12 @@ class EngineThread(threading.Thread):
             self._set_state("stopped")
         return not self.is_alive()
 
-    def apply_role(self, card, providers=None):
+    def apply_role(self, card, providers=None, reply_style_rules=None):
         """热切换角色卡。返回是否已应用（bot 未就绪时 False）。"""
         with self._lock:
             if self.bot is not None:
-                self.bot.apply_role(card, providers)
+                self.bot.apply_role(card, providers,
+                                    reply_style_rules=reply_style_rules)
                 return True
         return False
 

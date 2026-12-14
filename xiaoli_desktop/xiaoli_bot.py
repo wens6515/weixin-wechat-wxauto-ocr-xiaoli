@@ -21,6 +21,7 @@ from wechat_bot import (WeChatBot, Controller, logger,
 from wx_backend.models import MessageType
 from xiaoli_app.reminders_store import (RemindersStore, GRACE_SECONDS,
                                         WATCH_INTERVAL_MIN, WATCH_DEFAULT_TTL)
+from xiaoli_app.bot_daemons import in_quiet_window
 from xiaoli_app.web_search import web_fetch, resolve_redirect
 
 if getattr(sys.stdout, "encoding", "utf-8") != "utf-8":
@@ -44,6 +45,11 @@ TASK_DEFAULTS = {
     "file_send_method": "clipboard",   # 成果文件发送方式（UI 保存；业务恒走剪贴板，wxauto 后端已移除）
     "listen_hold_seconds": 2,   # 任务完成后延迟恢复消息监听的秒数（缓冲文件发送，防止切窗打断）
 }
+
+# 安静时段/暂停后残留队列的最大迟到容忍：超过即丢弃，不补发陈旧追尾/主动发起
+# （否则夜里 23:59 登记的追尾会在早上 07:00 安静结束后发给对方）
+FOLLOWUP_STALE_SECONDS = 300.0
+PROACTIVE_STALE_SECONDS = 600.0
 
 # 任务进度转发（progress.json 协议）：天枢每**新写一次** progress.json 就
 # 回传一次进度——不再有静默期与最小间隔闸门（用户定案）。轮询重复读到同一
@@ -304,7 +310,7 @@ class AgentBot(WeChatBot):
             logger.error("请输入有效序号")
         return None
 
-    def apply_role(self, card, providers=None):
+    def apply_role(self, card, providers=None, reply_style_rules=None):
         """热切换角色卡：人格/昵称/模型/参数/端点（带锁）。
 
         card 由 card_store 规范化；providers 为 config.json 的 providers 路由表。
@@ -326,6 +332,8 @@ class AgentBot(WeChatBot):
             self.api_key = proj.get("ai_api_key", self.api_key)
             self.vision_api_url = proj.get("vision_api_url", self.vision_api_url)
             self.vision_api_key = proj.get("vision_api_key", self.vision_api_key)
+            if reply_style_rules is not None:
+                self.reply_style_rules = str(reply_style_rules)
         logger.info(
             f"[角色卡] 已切换: {card.get('name')} "
             f"(chat={self.chat_model}, temp={self.chat_temperature})"
@@ -518,8 +526,17 @@ class AgentBot(WeChatBot):
         （实质回复 → 占位归零）；None → 返回 None，调用方降级。
         无用户文字，JSON 解析失败降级用 arguments 原文。
         """
-        return self._apply_vision_result(
+        handled = self._apply_vision_result(
             chat_name, sender, result, img_paths=img_paths)
+        if handled:
+            # 纯图/小表情路径没有 user 历史条目（_apply_vision_result 的
+            # user_text 为 None），关系层「每条用户消息 +1」在这里显式补分。
+            try:
+                from xiaoli_app.relationship_store import bump_for
+                bump_for(self, chat_name)
+            except Exception:
+                pass
+        return handled
 
     def _dispatch_and_notify(self, chat_name, sender, task_desc, attachment_paths=None, extra=None):
         """投递任务 → 微信告知"处理中" → 唤起天枢窗口。返回是否投递成功"""
@@ -868,22 +885,23 @@ class AgentBot(WeChatBot):
             actions = resp.get("actions") or []
             if actions:
                 # 工具循环内已发出：只入史 + 收尾，不再重发
-                self._commit_tool_actions(chat, actions, user_text=trigger)
+                self._commit_tool_actions(chat, actions, user_text=trigger,
+                                          count_user=False)
                 logger.info(f"[触发回递] {chat!r} 已通过工具发送")
                 return "sent", None
             if strict:
-                self._add_history(chat, "user", trigger)
+                self._add_history(chat, "user", trigger, count_user=False)
                 self._add_history(chat, "assistant", "[触发未回复]")
                 logger.info(f"[严格工具] {chat!r} 触发事件未调用发送工具，不回复")
                 return "silent", None
             reply = strip_reply_prefix(str(resp.get("content") or "").strip())
             if reply:
-                self._add_history(chat, "user", trigger)
+                self._add_history(chat, "user", trigger, count_user=False)
                 self._add_history(chat, "assistant", reply)
                 return "reply", reply
             return "fallback", None
         if resp and resp.get("kind") == "silent":
-            self._add_history(chat, "user", trigger)
+            self._add_history(chat, "user", trigger, count_user=False)
             self._add_history(chat, "assistant", "[触发未回复]")
             return "silent", None
         if resp and resp.get("kind") == "tool_call" \
@@ -895,7 +913,7 @@ class AgentBot(WeChatBot):
         if resp and resp.get("kind") == "tool_call" \
                 and resp.get("name") == "no_reply":
             # 模型对触发事件本身选择沉默（罕见）：记录在案，不发送不降级
-            self._add_history(chat, "user", trigger)
+            self._add_history(chat, "user", trigger, count_user=False)
             self._add_history(chat, "assistant", "[触发未回复]")
             logger.info(f"[静默] {chat!r} 模型对触发事件选择沉默")
             return "silent", None
@@ -1288,6 +1306,63 @@ class AgentBot(WeChatBot):
             return f"文件已发送：{os.path.basename(path)}"
         return "文件发送失败（微信没接住粘贴），先用文字说明吧"
 
+    # ---------- 任务桥聊天内查询/取消（3.6.0） ----------
+
+    def _exec_query_task_status(self):
+        """query_task_status 工具执行：扫任务目录给模型一份可转告的状态摘要。
+        waiting=天枢处理中 / done=已完成待回传 / archived=已回传归档（只列
+        最近几条，防长会话把 token 撑爆）。"""
+        from xiaoli_app.task_bridge import scan_task_status
+        entries, waiting, done, archived = scan_task_status(self.tasks_dir)
+        if not entries:
+            return "任务目录是空的：当前没有任何任务在跑或已归档"
+        lines = [f"排队/处理中 {waiting} 个，已完成待回传 {done} 个，"
+                 f"已归档 {archived} 个。最近的任务："]
+        for name, state, desc, mtime in entries[:10]:
+            state_label = {"waiting": "处理中", "done": "已完成待回传",
+                           "archived": "已回传"}.get(state, state)
+            lines.append(f"- [{state_label}] {name}｜{desc or '（无描述）'}｜{mtime}")
+        if len(entries) > 10:
+            lines.append(f"…（共 {len(entries)} 条，只列最近 10 条）")
+        lines.append("转告用户时用口语概括就行（任务 id 只在用户要取消时才需要）")
+        return "\n".join(lines)
+
+    def _exec_cancel_task(self, task_id):
+        """cancel_task 工具执行：把未回传的任务目录移进 cancelled/，让它退出
+        轮询与监听闸（cancelled 目录本身没有 task.json，has_active_tasks /
+        poll_outbox 都不会再看它）。天枢侧可能还在跑（进程不归这里管），但
+        结果不会再回传——回执如实说明。"""
+        from xiaoli_app.task_bridge import scan_task_status
+        name = str(task_id or "").strip()
+        if not name or os.path.basename(name) != name or name in ("sent", "cancelled"):
+            return "task_id 不合法（要 query_task_status 结果里给的任务 id）"
+        task_dir = os.path.join(self.tasks_dir, name)
+        if not os.path.isdir(task_dir):
+            return f"任务 {name} 不存在（可能已经回传归档了，归档的任务取消不了）"
+        entries, _w, _d, _a = scan_task_status(self.tasks_dir)
+        state = next((e[1] for e in entries if e[0] == name), None)
+        if state == "archived":
+            return f"任务 {name} 已回传归档，取消不了"
+        if state not in ("waiting", "done"):
+            return (f"任务 {name} 不存在或不是可取消的任务"
+                    "（要 query_task_status 结果里给的任务 id）")
+        cancelled_dir = os.path.join(self.tasks_dir, "cancelled")
+        try:
+            os.makedirs(cancelled_dir, exist_ok=True)
+            dst = os.path.join(cancelled_dir, name)
+            if os.path.isdir(dst):
+                # 同名残留：上次取消的残骸，加序号错开，绝不覆盖
+                dst = os.path.join(
+                    cancelled_dir,
+                    f"{name}_{int(time.time()) % 100000}")
+            os.rename(task_dir, dst)
+        except Exception as e:
+            logger.error(f"[任务取消] 移动失败 {name}: {e}")
+            return f"取消失败：{e}"
+        logger.info(f"[任务取消] {name} 已移入 cancelled/（天枢侧结果不再回传）")
+        return (f"任务 {name} 已取消：任务目录已撤出轮询，结果不会再回传。"
+                "注意天枢那边可能还在跑，但不会再打扰这边")
+
     def _handle_text(self, chat_name, sender, content, msg_id=None,
                      multi_sender=False, img_paths=None):
         """文本消息统一处理：vision-exp 单调用判断+回复 → 天枢投递 或 普通聊天。
@@ -1353,6 +1428,24 @@ class AgentBot(WeChatBot):
             self._drain_reminders()
         if getattr(self, "_condition_queue", None) is not None:
             self._drain_conditions()
+        # 全局安静时段（默认关）：夜里不追尾、不主动发起、不回复消息、不
+        # 回传任务成果（结果留在任务目录，到点后统一投递——夜里弹成果文件
+        # 也是打扰）；定时/条件触发器照常消费（上面已 drain——用户点名要的
+        # 提醒不该被静音）。红圈不点不读，期间零模型调用；状态转换只记一次
+        # 日志，不刷屏。
+        if in_quiet_window(getattr(self, "quiet_hours_enabled", False),
+                           getattr(self, "quiet_hours_start", "00:00"),
+                           getattr(self, "quiet_hours_end", "07:00")):
+            if not getattr(self, "_quiet_logged", False):
+                self._quiet_logged = True
+                logger.info(f"[安静时段] "
+                            f"{getattr(self, 'quiet_hours_start', '00:00')}"
+                            f"~{getattr(self, 'quiet_hours_end', '07:00')}"
+                            " 回复/主动/追尾/任务回传暂停（触发器照常）")
+            return
+        if getattr(self, "_quiet_logged", False):
+            self._quiet_logged = False
+            logger.info("[安静时段] 结束，恢复消息回复")
         # 追尾评估到期消费（主循环节点——发送切会话，窗口互斥纪律同触发器）
         if getattr(self, "_followup_pending", None):
             self._drain_followups()
@@ -1639,15 +1732,26 @@ class AgentBot(WeChatBot):
         插一句「对了」很怪。评估小调用无图带历史；[不补]/失败/工具调用一律
         放弃本轮。发送走 _send_trigger_reply（切会话+标题复验防发错人）。"""
         if self.paused or self._sending_lock or self._budget_exhausted():
-            # 到期项留在队列里：暂停/回传占用/预算耗尽期间不消费也不丢弃
-            # （暂停几小时后恢复，过期项会被「对方已说话」护栏或冷却拦下）
+            # 到期项留在队列里：暂停/回传占用/预算耗尽期间不消费；
+            # 恢复后超过 FOLLOWUP_STALE_SECONDS 的陈旧项在下方直接丢弃
             return
         now = time.time()
-        due = [p for p in self._followup_pending if p["due_at"] <= now]
+        due = []
+        keep = []
+        for p in self._followup_pending:
+            due_at = float(p.get("due_at") or 0.0)
+            if due_at > now:
+                keep.append(p)
+                continue
+            if now - due_at > FOLLOWUP_STALE_SECONDS:
+                logger.debug(
+                    f"[追尾] {p.get('chat')!r} 过期丢弃（迟到 {now - due_at:.0f}s，"
+                    "安静时段/暂停后不补发陈旧追尾）")
+                continue
+            due.append(p)
+        self._followup_pending = keep
         if not due:
             return
-        self._followup_pending = [p for p in self._followup_pending
-                                  if p["due_at"] > now]
         for p in due:
             chat = p["chat"]
             if self._chat_last_user_at(chat) > p["scheduled_at"]:
@@ -1784,6 +1888,14 @@ class AgentBot(WeChatBot):
             logger.debug(f"[主动] {chat!r} 最后一条消息时间无效，跳过")
             return
         now = time.time()
+        try:
+            _due_at = float(ev.get("due_at") or 0.0)
+        except (TypeError, ValueError):
+            _due_at = 0.0
+        if _due_at and now - _due_at > PROACTIVE_STALE_SECONDS:
+            logger.debug(f"[主动] {chat!r} 队列项已过期（迟到 "
+                         f"{now - _due_at:.0f}s），丢弃")
+            return
         if last.get("role") == "user":
             # 上一条还没回：先走正常回复链路，不在一条旧消息上主动搭话
             logger.debug(f"[主动] {chat!r} 最后一条是未回复的 user，跳过")
@@ -2384,7 +2496,8 @@ class AgentBot(WeChatBot):
         """是否严格工具化回复（默认严格；未初始化的测试桩按旧行为）。"""
         return getattr(self, "tool_reply_mode", "compat") == "strict"
 
-    def _commit_tool_actions(self, chat, actions, user_text=None):
+    def _commit_tool_actions(self, chat, actions, user_text=None,
+                             count_user=True):
         """工具循环已经把动作发出去了：只做入史 / 占位归零 / 收尾钩子。
 
         严格工具模式下发送发生在 call_vision_api 的工具循环里（send_message
@@ -2395,7 +2508,7 @@ class AgentBot(WeChatBot):
         if not actions:
             return False
         if user_text:
-            self._add_history(chat, "user", user_text)
+            self._add_history(chat, "user", user_text, count_user=count_user)
         last_text = ""
         for a in actions:
             mark = self._action_history_text(a)

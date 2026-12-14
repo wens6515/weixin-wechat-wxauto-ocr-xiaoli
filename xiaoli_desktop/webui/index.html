@@ -299,6 +299,12 @@
             </div>
             <label class="form-item block"><span>人格设定（system prompt）*</span>
               <textarea id="cardPrompt" rows="7" placeholder="角色人格设定…"></textarea></label>
+            <div class="form-item block reply-style-row" style="margin:8px 0 4px">
+              <label for="cardReplyStyle" style="flex:0 0 auto">回复风格纪律</label>
+              <select id="cardReplyStyle" style="flex:1;min-width:0"></select>
+              <button class="mini-btn ghost" id="btnReplyStyleManage" type="button">管理回复风格…</button>
+            </div>
+            <small style="display:block;color:var(--muted);margin:0 0 8px">这张卡绑定的「回复风格纪律」会在人设之后注入模型；选「不注入」则不发送这段规范。</small>
             <div class="form-grid three">
               <label class="form-item"><span>温度 0~2</span><input id="cardTemp" type="number" min="0" max="2" step="0.1"></label>
               <label class="form-item"><span>top_p 0~1</span><input id="cardTopP" type="number" min="0" max="1" step="0.05"></label>
@@ -637,11 +643,21 @@
         <div class="glass sec-card" id="sec-web" data-group="ability">
           <div class="card-title"><svg class="ic"><use href="#i-globe"/></svg>联网搜索</div>
           <div class="feat-row slim">
-            <div class="feat-text"><b>启用联网搜索</b><small>搜狗 / 必应 / 百度三源并发 + 网页正文抓取，零配置无需 key</small></div>
+            <div class="feat-text"><b>启用联网搜索</b><small>本地三源：搜狗 / 必应 / 百度并发 + 网页正文抓取，零配置无需 key；也可切「自动」让 DeepSeek 官方模型走服务端联网</small></div>
             <label class="switch"><input type="checkbox" id="cbWebSearch"><span class="track"></span></label>
           </div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>搜索来源</b><small>「仅本地三源」= 保持原来的本地多引擎搜索（默认）；「自动」= 当前会话走 DeepSeek 官方端点且模型为 deepseek-flash 系时改用官方服务端联网工具（deepseek_web_search / deepseek_read_url），其他模型与中转仍回落本地三源</small></div>
+            <div class="seg" id="webSearchSrcSeg">
+              <button data-v="local" class="active">仅本地三源</button>
+              <button data-v="auto">自动（DeepSeek 联网）</button>
+            </div>
+          </div>
+          <div class="feat-row slim" id="webSearchAutoHint" hidden>
+            <div class="feat-text"><b style="color:var(--warn,#e8b34b)">DeepSeek 自动联网提示</b><small>DeepSeek 模式下该请求的 temperature、top_p 会被服务端忽略（角色卡温度在这条链路失效）；服务端搜索工具调用本身不单独计费，但搜索结果会进入上下文按 token 计费。</small></div>
+          </div>
           <div class="form-grid">
-            <label class="form-item grow"><span>搜索代理（可选，仅影响搜索/抓取）</span><input id="edWebProxy" type="text" placeholder="http://127.0.0.1:7897"></label>
+            <label class="form-item grow"><span>搜索代理（可选，仅影响本地搜索/抓取）</span><input id="edWebProxy" type="text" placeholder="http://127.0.0.1:7897"></label>
           </div>
         </div>
 
@@ -710,6 +726,8 @@
               <option value="follow">跟随全局</option><option value="on">开启</option><option value="off">关闭</option></select></label>
             <label class="form-item"><span>状态监视</span><select data-feature="state_watch">
               <option value="follow">跟随全局</option><option value="on">开启</option><option value="off">关闭</option></select></label>
+            <label class="form-item"><span>扩展工具</span><select data-feature="ext_tools">
+              <option value="follow">跟随全局</option><option value="on">开启</option><option value="off">关闭</option></select></label>
           </div>
           <div class="editor-actions">
             <button class="mini-btn ghost danger" id="btnOvrClear">清除该聊天全部例外</button>
@@ -750,6 +768,10 @@
           <div class="feat-row slim">
             <div class="feat-text"><b>小漓状态层</b><small>让小漓随时段/聊天热度/近期情绪自然起伏（深夜犯困、聊得投入兴奋）。时段与热度本地计算；情绪由每次回复后的一次小调用定量（每聊天 5 分钟一次，有少量额外成本）</small></div>
             <label class="switch"><input type="checkbox" id="cbPersonaState"><span class="track"></span></label>
+          </div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>关系状态层</b><small>小漓记得和每个人熟到什么程度（陌生→认识→熟悉→老友，随聊天慢慢生长），语气随之变化——对陌生人客气试探，对老友直接开损。话题偏好与相处基调由状态层的定量调用顺带产出（状态层开着不多花钱，关着时只有档位演化）。默认关</small></div>
+            <label class="switch"><input type="checkbox" id="cbRelationship"><span class="track"></span></label>
           </div>
           <div class="feat-row slim">
             <div class="feat-text"><b>工具化回复</b><small>模型要发消息必须调用发送工具（文字用 send_message、语音用 send_voice、表情/图片/文件用对应工具）——直接输出的文字不会发送。关闭则回到旧版「文本即发送」，适合弱工具模型或排障</small>
@@ -853,6 +875,21 @@
           </div>
         </div>
 
+        <!-- 全局安静时段（默认关） -->
+        <div class="glass sec-card" id="sec-quiet" data-group="auto">
+          <div class="card-title"><svg class="ic"><use href="#i-clock"/></svg>全局安静时段
+            <span class="title-hint">夜里不回复消息、不主动发起、不追尾、不回传任务成果；定时/条件触发器照常（点名要的提醒不被静音）</span></div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>开启安静时段</b><small>到点后红圈不点不读，期间零模型调用；到点自动恢复，积压的消息与任务结果统一处理（主动发起另有自己的安静时段，两者独立）。支持跨午夜</small></div>
+            <label class="switch"><input type="checkbox" id="cbQuietHours"><span class="track"></span></label>
+          </div>
+          <div class="form-grid three">
+            <label class="form-item"><span>开始</span><input id="spQuietStart" type="time"></label>
+            <label class="form-item"><span>结束</span><input id="spQuietEnd" type="time"></label>
+            <div class="form-item"><span>&nbsp;</span><small style="color:var(--muted)">如 00:00 ~ 07:00</small></div>
+          </div>
+        </div>
+
         <!-- 回复节奏 -->
         <div class="glass sec-card" id="sec-pace" data-group="chat">
           <div class="card-title"><svg class="ic"><use href="#i-clock"/></svg>回复节奏</div>
@@ -907,6 +944,77 @@
             <label class="form-item"><span>画图接口（OpenAI images 兼容）</span><input id="spImageGenEndpoint" type="text" placeholder="http://127.0.0.1:7860/v1/images/generations"></label>
             <label class="form-item"><span>画图模型</span><input id="spImageGenModel" type="text" placeholder="如 doubao:seed-image / sd-xl"></label>
             <label class="form-item"><span>画图 API Key（可空）</span><input id="spImageGenKey" type="password" placeholder="自部署服务可留空"></label>
+          </div>
+        </div>
+
+        <!-- 扩展工具（3.6.0，默认关） -->
+        <div class="glass sec-card" id="sec-exttools" data-group="ability">
+          <div class="card-title"><svg class="ic"><use href="#i-ext"/></svg>扩展工具
+            <span class="title-hint">给小漓装新本事：一个工具一个 JSON manifest（HTTP 接口或本地脚本），保存即时生效，零改核心代码</span></div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>启用扩展工具</b><small>开启后 ext_tools/ 目录里的工具自动进模型工具面（可在「会话开关」里按聊天覆盖）；工具实际名自动加 ext_ 前缀，与内置工具永不冲突。脚本只允许目录内的 .py，参数走 stdin JSON，密钥走 DPAPI 加密存储</small></div>
+            <label class="switch"><input type="checkbox" id="cbExtTools"><span class="track"></span></label>
+          </div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b id="extToolCount">工具清单加载中…</b><small id="extToolDir">扫描 ext_tools/ 目录</small>
+              <div id="extToolErrors" hidden style="margin-top:6px"></div>
+            </div>
+            <div class="form-btns">
+              <button class="mini-btn" id="btnExtRefresh"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+              <button class="mini-btn" id="btnExtNew"><svg class="ic"><use href="#i-plus"/></svg>新建工具</button>
+              <button class="mini-btn" id="btnExtSecrets"><svg class="ic"><use href="#i-key"/></svg>密钥管理</button>
+            </div>
+          </div>
+          <div id="extToolList"></div>
+          <!-- 工具编辑器（内嵌，点新建/编辑展开） -->
+          <div id="extEditor" hidden style="margin-top:10px;border-top:1px solid var(--line,#333);padding-top:10px">
+            <div class="form-grid three">
+              <label class="form-item"><span>工具名（小写字母/数字/下划线）</span><input id="edExtName" type="text" placeholder="query_grade"></label>
+              <label class="form-item"><span>类型</span>
+                <div class="seg" id="extKindSeg"><button data-v="query" class="active">query（结果回填）</button><button data-v="action">action（执行回执）</button></div>
+              </label>
+              <label class="form-item"><span>执行器</span>
+                <div class="seg" id="extExecSeg"><button data-v="http" class="active">HTTP</button><button data-v="script">脚本</button></div>
+              </label>
+            </div>
+            <label class="form-item" style="margin-top:8px"><span>描述（模型靠它决定何时调用，写清楚能力与场景）</span><input id="edExtDesc" type="text" placeholder="查询教务系统成绩，需要学号"></label>
+            <label class="form-item" style="margin-top:8px"><span>参数表 JSON（键=参数名；type: string/number/boolean，required 必填）</span>
+              <textarea id="edExtParams" rows="3" placeholder='{"student_id": {"type": "string", "description": "学号", "required": true}}'></textarea></label>
+            <div id="extHttpFields">
+              <div class="form-grid three" style="margin-top:8px">
+                <label class="form-item" style="grid-column:span 2"><span>URL（支持 {{参数}} 占位）</span><input id="edExtUrl" type="text" placeholder="https://example.com/api/grade/{{student_id}}"></label>
+                <label class="form-item"><span>方法</span>
+                  <div class="seg" id="extMethodSeg"><button data-v="GET" class="active">GET</button><button data-v="POST">POST</button></div>
+                </label>
+              </div>
+              <div class="form-grid three" style="margin-top:8px">
+                <label class="form-item"><span>请求头 JSON（密钥用 ${secrets.名}）</span><textarea id="edExtHeaders" rows="2" placeholder='{"Authorization": "Bearer ${secrets.grade_key}"}'></textarea></label>
+                <label class="form-item"><span>URL query JSON</span><textarea id="edExtQuery" rows="2" placeholder='{"year": "{{year}}"}'></textarea></label>
+                <label class="form-item"><span>POST body JSON</span><textarea id="edExtBody" rows="2" placeholder='{"id": "{{student_id}}"}'></textarea></label>
+              </div>
+            </div>
+            <div id="extScriptFields" hidden style="margin-top:8px">
+              <label class="form-item"><span>脚本文件名（ext_tools/ 目录内的 .py；参数 JSON 走 stdin，stdout 即结果）</span><input id="edExtScript" type="text" placeholder="grade.py"></label>
+            </div>
+            <div class="form-grid three" style="margin-top:8px">
+              <label class="form-item"><span>超时（秒，上限 60）</span><input id="edExtTimeout" type="number" min="1" max="60" value="15"></label>
+              <label class="form-item"><span>输出上限（字，上限 8000）</span><input id="edExtCap" type="number" min="200" max="8000" value="2000"></label>
+              <div class="form-item"><span>&nbsp;</span><div class="form-btns">
+                <button class="mini-btn" id="btnExtSave"><svg class="ic"><use href="#i-check"/></svg>保存</button>
+                <button class="mini-btn" id="btnExtTest"><svg class="ic"><use href="#i-play"/></svg>测试运行</button>
+                <button class="mini-btn ghost" id="btnExtCancel">收起</button>
+              </div></div>
+            </div>
+            <div class="form-item" style="margin-top:8px"><span>测试输出</span><pre id="edExtTestOut" style="white-space:pre-wrap;max-height:160px;overflow:auto;color:var(--muted)">（未运行）</pre></div>
+          </div>
+          <!-- 密钥管理（内嵌） -->
+          <div id="extSecrets" hidden style="margin-top:10px;border-top:1px solid var(--line,#333);padding-top:10px">
+            <div class="form-grid three">
+              <label class="form-item"><span>密钥名（工具里用 ${secrets.名} 引用）</span><input id="edSecretName" type="text" placeholder="grade_key"></label>
+              <label class="form-item"><span>密钥值（DPAPI 加密落盘，永不明文回显）</span><input id="edSecretValue" type="password" placeholder="粘贴后点保存"></label>
+              <div class="form-item"><span>&nbsp;</span><div class="form-btns"><button class="mini-btn" id="btnSecretSave"><svg class="ic"><use href="#i-check"/></svg>保存密钥</button></div></div>
+            </div>
+            <div id="secretList" style="margin-top:6px;color:var(--muted)"></div>
           </div>
         </div>
 
@@ -1145,6 +1253,43 @@
       <button class="mini-btn" id="tgDone"><svg class="ic"><use href="#i-check"/></svg>② 我已配置完成</button>
     </div>
     <p class="calib-legend" style="margin-top:10px">配置一次即可，之后小漓投递任务时会自动唤起天枢（全自动模式）。也可稍后到「设置 → 任务桥 → 天枢配置引导」重跑。</p>
+  </div>
+
+  <!-- 回复风格纪律库管理 -->
+  <div class="modal glass" id="modalReplyStyles" hidden>
+    <div class="modal-head"><svg class="ic"><use href="#i-edit"/></svg><b>回复风格纪律</b>
+      <button class="win-btn modal-close" data-close><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <p class="confirm-text" style="margin:0 0 8px">角色卡绑定风格；修改风格正文会对所有引用它的角色卡（及其绑定的会话）立即生效。正文留空等同不注入。</p>
+    <div class="modal-actions">
+      <button class="mini-btn" id="btnStyleNew"><svg class="ic"><use href="#i-plus"/></svg>新建风格</button>
+      <button class="mini-btn ghost" id="btnStyleFromDefault">基于默认新建</button>
+      <button class="mini-btn ghost" id="btnStyleResetDefault">恢复默认正文</button>
+    </div>
+    <div id="styleList" class="style-list"></div>
+    <div id="styleEditor" hidden style="margin-top:10px;border-top:1px solid var(--line,#333);padding-top:10px">
+      <div class="form-grid">
+        <label class="form-item"><span>风格名称（新建必填，≤24字）</span><input id="edStyleName" type="text" maxlength="24" placeholder="例如：简洁认真风"></label>
+        <div class="form-item"><span id="styleEditorTitle">新建风格</span><small style="color:var(--muted)">内置默认风格名称固定；新建后自动生成 id，改名不影响已绑定的卡</small></div>
+      </div>
+      <label class="form-item block" style="margin-top:8px"><span>回复风格纪律正文（≤8000 字）</span>
+        <textarea id="edStyleContent" rows="10" placeholder="发给模型的回复规范提示词…"></textarea></label>
+      <div class="editor-actions">
+        <button class="mini-btn" id="btnStyleSave"><svg class="ic"><use href="#i-check"/></svg>保存</button>
+        <button class="mini-btn ghost" id="btnStyleCancel">收起</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除被引用风格：改绑界面 -->
+  <div class="modal glass" id="modalStyleReassign" hidden>
+    <div class="modal-head"><svg class="ic"><use href="#i-layers"/></svg><b>改绑引用后再删除</b>
+      <button class="win-btn modal-close" data-close><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <p class="confirm-text" id="styleReassignHint"></p>
+    <div id="styleReassignList" class="style-reassign-list"></div>
+    <div class="editor-actions">
+      <button class="mini-btn ghost" id="btnStyleReassignCancel">取消</button>
+      <button class="mini-btn danger" id="btnStyleReassignOk">改绑并删除</button>
+    </div>
   </div>
 </div>
 

@@ -19,6 +19,7 @@ CARD_FIELDS = {
     "id", "name", "emoji", "system_prompt", "nickname",
     "chat_provider", "chat_model",
     "temperature", "top_p", "max_history",
+    "reply_style_id",
 }
 # 必填字段
 REQUIRED_FIELDS = {"id", "name", "system_prompt"}

@@ -17,6 +17,7 @@ import pyautogui
 # CLI）承担，不依赖此保护，故关闭。
 pyautogui.FAILSAFE = False
 import tempfile
+from urllib.parse import urlparse
 from wx_backend import BackendConfigError, create_backend
 from wx_backend.visual_regions import parse_title
 from xiaoli_app.config_store import AI_DEFAULTS, REPLY_STYLE_RULES
@@ -116,6 +117,13 @@ logger = logging.getLogger("xiaoli")
 # V4.1 Flash（官方现行名，原生多模态——旧名 deepseek-v4-flash-vision-exp 仍可
 # 调用，但已由同一模型提供服务）。
 VISION_MODEL_DEFAULT = "deepseek-flash"
+
+# DeepSeek 服务端联网工具（2026 联网工具 API）：chat/completions 的 tools 数组
+# 里声明，搜索/抓取在服务端完成、模型自主决定是否联网，客户端不执行工具。
+# 仅官方 api.deepseek.com + deepseek-flash 系模型可用（web_search_backend=auto 时启用）。
+DEEPSEEK_SERVER_TOOL_TYPES = ("deepseek_web_search", "deepseek_read_url")
+DEEPSEEK_SEARCH_MODELS = ("deepseek-flash", "deepseek-v4-flash",
+                          "deepseek-v4-flash-vision-exp")
 
 # 重试常量与 ApiCallError 由 llm_client re-export 提供（见上方导入）
 
@@ -349,6 +357,53 @@ def _tool_arg(tc, key):
     return str(args.get(key) or "").strip() if isinstance(args, dict) else ""
 
 
+def _web_search_tool_spec():
+    """本地三源联网搜索的函数工具声明（DeepSeek 服务端联网模式下不声明它）。"""
+    return {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "联网搜索（搜狗/必应/百度多引擎并发）。需要实时信息"
+                           "（天气/新闻/价格/赛事结果等）或拿不准的事实时调用。"
+                           "query 一次只查一个主题，用简短中文短语，多个主体用"
+                           "空格分开（如「云溪天气」「某高校教师名」），不要堆"
+                           "修饰词。若返回结果与查询主题明显无关（如搜人名得到"
+                           "无关实体），换措辞再搜一次：调整词序、增删限定词"
+                           "（如加「教授」「简介」）或改用更具体的表述",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string",
+                              "description": "简短中文短语，一次一个主题，"
+                                             "多个主体用空格分开"
+                                             "（如「云溪天气」「某高校教师名」）"},
+                },
+                "required": ["query"],
+            },
+        },
+    }
+
+
+def _web_fetch_tool_spec():
+    """抓取网页正文的函数工具声明（DeepSeek 服务端联网模式下仍保留作深读兜底）。"""
+    return {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "抓取网页正文全文。搜索结果里挑最相关的来源"
+                           "（如天气网页面）后调用，读取其中具体的数据"
+                           "（气温/天气/比分等）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要抓取的网页 URL"},
+                },
+                "required": ["url"],
+            },
+        },
+    }
+
+
 class WeChatBot(MediaCaptureMixin):
     def __init__(self, cfg, stop_event=None, max_connect_retries=None):
         """stop_event：微信连接重试可被外部中断（GUI 引擎停止时用，None=不中断）。
@@ -373,6 +428,9 @@ class WeChatBot(MediaCaptureMixin):
         self.reply_max_tokens = max(
             100, int(cfg.get("reply_max_tokens", REPLY_MAX_TOKENS)))
         self.system_prompt = cfg.get("system_prompt", AI_DEFAULTS["system_prompt"])
+        # 回复风格纪律（按角色卡绑定风格库解析后的正文；空串 = 不注入）
+        _rs = cfg.get("reply_style_rules")
+        self.reply_style_rules = REPLY_STYLE_RULES if _rs is None else str(_rs)
         self.max_history = cfg.get("max_history", AI_DEFAULTS["max_history"])
         # 上下文预算（chat/vision 两条链路共用的 fit_messages_in_budget 裁剪依据）
         self.max_context_tokens = max(
@@ -441,6 +499,23 @@ class WeChatBot(MediaCaptureMixin):
         # 「表情包」目录绑定（与壁纸库同一发现模式，见 sticker_store）。
         self.sticker_mode = str(
             cfg.get("sticker_mode", "off") or "off").strip().lower()
+        # 扩展工具（ext_tools/ 目录 manifest）：HTTP / 本地脚本执行器，
+        # 动态并入工具声明——小漓「能干什么」可插拔。密钥经 ext_secrets
+        # （DPAPI 加密落盘）引用，运行时才解密。
+        self.ext_tools_enabled = bool(cfg.get("ext_tools_enabled", False))
+        self.ext_secrets = dict(cfg.get("ext_secrets") or {})
+        # 关系状态层（默认关，用户定案）：per-chat 熟悉度演化（本地累计，
+        # 零 API）+ 话题/基调搭定量调用顺带产出；注入在尾区且签名不变只注
+        # 短标记（缓存纪律）。
+        self.relationship_enabled = bool(
+            cfg.get("relationship_enabled", False))
+        # 全局安静时段（默认关）：夜里不回复消息、不主动发起、不追尾；
+        # 定时/条件触发器照常（那是用户点名要的，不该被静音）。
+        self.quiet_hours_enabled = bool(cfg.get("quiet_hours_enabled", False))
+        self.quiet_hours_start = str(
+            cfg.get("quiet_hours_start", "00:00") or "00:00")
+        self.quiet_hours_end = str(
+            cfg.get("quiet_hours_end", "07:00") or "07:00")
         # 图片/文件发送（默认关）：开启时注入 send_image/send_file 工具。
         # 画图走用户自配的 OpenAI images 兼容端点（画图接口化，对齐语音的
         # 音源接口化——端点/模型为空 = 能力不齐，执行时回执告知）。
@@ -462,6 +537,12 @@ class WeChatBot(MediaCaptureMixin):
         self.active_voice_profile_id = str(
             cfg.get("active_voice_profile_id", "") or "")
         self.web_search_enabled = bool(cfg.get("web_search_enabled", True))
+        # 联网搜索来源（3.6.0）：local（默认，本地三源）/ auto（当前会话走
+        # DeepSeek 官方端点且模型为 deepseek-flash 系时改用服务端联网工具）
+        self.web_search_backend = str(
+            cfg.get("web_search_backend", "local") or "local").strip().lower()
+        if self.web_search_backend not in ("local", "auto"):
+            self.web_search_backend = "local"
         # 智能静默（no_reply 工具）：模型可自主决定对某条消息不回复。工具仅
         # 在开启时声明（关闭 = 模型看不到该能力，提示词也不提——防幻觉调用
         # 纪律）。静默分支的清红圈/记忆标注/占位归零在 AgentBot._handle_no_reply。
@@ -594,7 +675,7 @@ class WeChatBot(MediaCaptureMixin):
         return None if v is None else bool(v)
 
     def feature_enabled(self, chat_id, feature):
-        """该聊天的功能有效开关（feature ∈ web_search/task/state_watch）。
+        """该聊天的功能有效开关（feature ∈ web_search/task/state_watch/ext_tools）。
 
         per-chat 三态覆盖优先，缺省跟随全局；强制开优先于全局关（覆盖
         语义是「这个聊天单独放开」，投递/声明链路自足，无能力缺口）。"""
@@ -604,8 +685,57 @@ class WeChatBot(MediaCaptureMixin):
         base = {"web_search": bool(getattr(self, "web_search_enabled", True)),
                 "task": bool(getattr(self, "task_enabled", True)),
                 "state_watch": bool(getattr(self, "state_watch_enabled", False)),
+                "ext_tools": bool(getattr(self, "ext_tools_enabled", False)),
                 }.get(feature, False)
         return base
+
+    def _deepseek_server_search_active(self, chat_id=None):
+        """当前会话生效的卡是否满足 DeepSeek 服务端联网条件（auto 档）。
+
+        条件：web_search_backend == auto、端点 host 为官方 api.deepseek.com、
+        纯模型名属于 deepseek-flash 系（DEEPSEEK_SEARCH_MODELS）。第三方转发
+        （硅基流动等）、自定义中转、deepseek-v4-pro 等一律回落本地三源。
+        """
+        if str(getattr(self, "web_search_backend", "local") or "local") != "auto":
+            return False
+        ov = self._chat_overrides(chat_id) if chat_id else {}
+        url = str(ov.get("ai_api_url") or getattr(self, "vision_api_url", "")
+                  or getattr(self, "api_url", "") or "")
+        model = str(ov.get("chat_model") or getattr(self, "chat_model", "")
+                    or VISION_MODEL_DEFAULT or "")
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            host = ""
+        if host != "api.deepseek.com":
+            return False
+        return strip_model_prefix(model) in DEEPSEEK_SEARCH_MODELS
+
+    def _search_source_note(self, chat_id=None):
+        """本轮联网来源诊断文案：call_vision_api 每次请求打一行 DEBUG，测试后
+        直接 grep bot.log 的「[搜索来源]」即可核对走的是 DeepSeek 服务端联网
+        还是本地三源。"""
+        if not self.feature_enabled(chat_id, "web_search"):
+            return "联网搜索关闭（不声明搜索工具）"
+        ov = self._chat_overrides(chat_id) if chat_id else {}
+        url = str(ov.get("ai_api_url") or getattr(self, "vision_api_url", "")
+                  or getattr(self, "api_url", "") or "")
+        model = strip_model_prefix(str(
+            ov.get("chat_model") or getattr(self, "chat_model", "")
+            or VISION_MODEL_DEFAULT or ""))
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            host = ""
+        backend = str(getattr(self, "web_search_backend", "local") or "local")
+        if self._deepseek_server_search_active(chat_id):
+            return (f"auto→DeepSeek 服务端联网（host={host} model={model}；"
+                    "声明 deepseek_web_search + deepseek_read_url，"
+                    "无本地 web_search/web_fetch 函数）")
+        if backend == "auto":
+            return (f"auto 未命中 DeepSeek 条件 → 回落本地三源"
+                    f"（host={host} model={model}；声明 web_search + web_fetch 函数）")
+        return "local 本地三源（声明 web_search + web_fetch 函数）"
 
     def voice_state(self, chat_id):
         """该聊天的语音有效模式："off" / "auto" / "always"。
@@ -1265,7 +1395,10 @@ class WeChatBot(MediaCaptureMixin):
         rec[chat_id] = [today, n]
         return n
 
-    def _add_history(self, chat_id, role, content):
+    def _add_history(self, chat_id, role, content, count_user=True):
+        """count_user：role=user 时是否给关系层计分（默认计）。
+        触发器回递等系统事件也以 user 角色入史（历史口径：user=触发事件），
+        它们不是用户本人发来的消息，调用方传 False 跳过计分。"""
         if str(role) == "user":
             # 状态层热度计数：先 seed（不含本条）再 +1，避免重复计数
             self._today_msg_count(chat_id)
@@ -1273,6 +1406,15 @@ class WeChatBot(MediaCaptureMixin):
             ent = self._msg_today.get(chat_id)
             if isinstance(ent, list) and ent[0] == today:
                 ent[1] = int(ent[1] or 0) + 1
+            # 关系状态层（默认关）：用户每来一条消息熟悉度 +1 分（本地
+            # 累计零 API；失败静默——记分不该影响消息处理）。
+            # 系统触发事件（count_user=False）不计分。
+            if count_user:
+                try:
+                    from xiaoli_app.relationship_store import bump_for
+                    bump_for(self, chat_id)
+                except Exception:
+                    pass
         self._mem.add(chat_id, role, content,
                       deep_enabled=bool(getattr(self, "memory_deep_enabled", True)))
 
@@ -1399,6 +1541,71 @@ class WeChatBot(MediaCaptureMixin):
                            meta=meta, retry=int(getattr(self, "api_retry", 2)),
                            wall_budget=float(getattr(
                                self, "api_wall_budget", API_WALL_BUDGET_DEFAULT)))
+
+    def _ext_tools(self):
+        """扩展工具清单（ext_tools/ manifest 扫描，带脏签名缓存）。
+
+        签名 = 目录 mtime 与各 manifest mtime 的最大值——设置页增删改文件
+        后下一轮请求自动生效，不用重启。载入错误只告警不抛（坏一个
+        manifest 不能打断回复链路）。"""
+        if not getattr(self, "ext_tools_enabled", False):
+            return []
+        from xiaoli_app import ext_tools as ext_mod
+        d = ext_mod.default_ext_tools_dir()
+        try:
+            sig = os.path.getmtime(d)
+            for fn in os.listdir(d):
+                if fn.lower().endswith(".json"):
+                    sig = max(sig, os.path.getmtime(os.path.join(d, fn)))
+        except OSError:
+            sig = 0.0
+        cache = self.__dict__.get("_ext_tools_cache")
+        if cache and cache[0] == sig:
+            return cache[1]
+        specs, errors = ext_mod.load_ext_tools(d)
+        for line in errors:
+            logger.warning(f"[扩展工具] {line}")
+        self.__dict__["_ext_tools_cache"] = (sig, specs)
+        return specs
+
+    def _ext_secret(self, name):
+        """ext_secrets 解密读取（webbridge 写入侧 DPAPI 加密，运行时才解）。
+        缺失/解密失败返回空串（执行器按缺参报错）。"""
+        raw = (getattr(self, "ext_secrets", {}) or {}).get(name)
+        if not raw:
+            return ""
+        s = str(raw)
+        if not s.startswith("dpapi:"):
+            return s  # 明文旧值兼容
+        try:
+            from xiaoli_app.config_store import _decrypt_secret
+            return _decrypt_secret(s) or ""
+        except Exception as e:
+            logger.warning(f"[扩展工具] 密钥 {name} 解密失败: {e}")
+            return ""
+
+    def _exec_ext_tool(self, tool_name, tc):
+        """ext_* 工具执行：找 spec → 校验模型传参 → 执行器（http/script）。
+        工具不存在/被禁用/参数缺失都回错误文本（模型如实转告），绝不抛。"""
+        from xiaoli_app import ext_tools as ext_mod
+        spec = next((s for s in self._ext_tools()
+                     if s.tool_name == tool_name
+                     and getattr(s, "enabled", True)), None)
+        if spec is None:
+            return f"工具 {tool_name} 不存在或未启用"
+        try:
+            raw = json.loads(((tc or {}).get("function") or {})
+                             .get("arguments") or "{}")
+        except (ValueError, TypeError):
+            raw = {}
+        params, err = ext_mod.validate_params(
+            spec, raw if isinstance(raw, dict) else {})
+        if err:
+            return f"参数有误：{err}"
+        secrets = {k: self._ext_secret(k)
+                   for k in (getattr(self, "ext_secrets", {}) or {})}
+        return ext_mod.execute(spec, params or {}, secrets,
+                               proxy=str(getattr(self, "web_proxy", "") or ""))
 
     def _vision_tools(self, chat_id, tool_only=False, force_no_reply=False):
         """call_vision_api 的工具声明集（单一事实源）：每个工具按自己的
@@ -1766,47 +1973,18 @@ class WeChatBot(MediaCaptureMixin):
         # cn.bing 反而会分词失败）；并给出结果无关时的换措辞重试策略——模型
         # 拿到垃圾结果只会硬答或放弃是此前搜索「不精确」的主因之一。
         if self.feature_enabled(chat_id, "web_search"):
-            tools.append({
-                "type": "function",
-                "function": {
-                    "name": "web_search",
-                    "description": "联网搜索（搜狗/必应/百度多引擎并发）。需要实时信息"
-                                   "（天气/新闻/价格/赛事结果等）或拿不准的事实时调用。"
-                                   "query 一次只查一个主题，用简短中文短语，多个主体用"
-                                   "空格分开（如「云溪天气」「某高校教师名」），不要堆"
-                                   "修饰词。若返回结果与查询主题明显无关（如搜人名得到"
-                                   "无关实体），换措辞再搜一次：调整词序、增删限定词"
-                                   "（如加「教授」「简介」）或改用更具体的表述",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string",
-                                      "description": "简短中文短语，一次一个主题，"
-                                                     "多个主体用空格分开"
-                                                     "（如「云溪天气」「某高校教师名」）"},
-                        },
-                        "required": ["query"],
-                    },
-                },
-            })
-            # 网页正文抓取（与 web_search 成对）：搜索摘要只有站点介绍，实时数据
-            # 在网页正文里——模型从搜索结果挑来源后抓正文自己读
-            tools.append({
-                "type": "function",
-                "function": {
-                    "name": "web_fetch",
-                    "description": "抓取网页正文全文。搜索结果里挑最相关的来源"
-                                   "（如天气网页面）后调用，读取其中具体的数据"
-                                   "（气温/天气/比分等）",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "url": {"type": "string", "description": "要抓取的网页 URL"},
-                        },
-                        "required": ["url"],
-                    },
-                },
-            })
+            if self._deepseek_server_search_active(chat_id):
+                # DeepSeek 服务端联网（auto 档命中）：只声明服务端工具，搜索/
+                # 读链接全在服务端完成；本地 web_search 与 web_fetch 函数都
+                # 不声明——留本地 web_fetch 时模型会绕开服务端联网直接抓它
+                # 猜出来的 URL（真机现象），auto 模式就名存实亡了。本地函数
+                # 只在 local 档或服务端工具被 400 拒绝的回退路径里出现。
+                tools.append({"type": "deepseek_web_search"})
+                tools.append({"type": "deepseek_read_url"})
+            else:
+                tools.append(_web_search_tool_spec())
+                tools.append(_web_fetch_tool_spec())
+
         # 深层记忆检索工具：仅启用深层记忆且有聊天上下文时声明——模型在
         # 「用户提到过去的事但自己记不清」时主动调用，避免凭空编造。
         # 共享记忆池开启时升级为跨聊天检索（scope 参数 + 描述说明），关闭时
@@ -1875,6 +2053,51 @@ class WeChatBot(MediaCaptureMixin):
                     },
                 },
             })
+        # 任务桥查询/取消（3.6.0，随任务桥开关）：聊天里直接问「任务跑完没」
+        # 就能答、能撤。取消只对未回传的任务生效（回执如实说明天枢侧可能
+        # 还在跑，但结果不会再回传）。
+        if chat_id and self.feature_enabled(chat_id, "task"):
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": "query_task_status",
+                    "description": "查询投递给天枢的任务状态：哪些在排队处理、"
+                                   "哪些已完成待回传、最近归档了哪些。用户问"
+                                   "「任务跑完没」「现在有几个任务在跑」时调用，"
+                                   "不要凭印象回答",
+                    "parameters": {"type": "object", "properties": {},
+                                   "required": []},
+                },
+            })
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": "cancel_task",
+                    "description": "取消一个还没回传的任务（按任务 id）。用户说"
+                                   "「别跑那个任务了/取消掉」时调用。已回传归档"
+                                   "的任务取消不了；取消后天枢侧可能仍在运行，"
+                                   "但结果不会再回传进来",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "task_id": {"type": "string",
+                                        "description": "要取消的任务 id"
+                                                       "（query_task_status "
+                                                       "结果里给的）"},
+                        },
+                        "required": ["task_id"],
+                    },
+                },
+            })
+        # 扩展工具（ext_tools/ manifest 动态声明）：HTTP / 本地脚本执行器。
+        # per-chat 三态开关（feature=ext_tools）+ manifest enabled 位双闸。
+        # schema 由 manifest 生成，模型看到的工具面随装随变。
+        if chat_id and self.feature_enabled(chat_id, "ext_tools"):
+            from xiaoli_app.ext_tools import tool_schema
+            for _spec in self._ext_tools():
+                if not getattr(_spec, "enabled", True):
+                    continue
+                tools.append(tool_schema(_spec))
         return tools
 
     def call_vision_api(self, content, chat_id=None, related_memory=None,
@@ -1960,15 +2183,34 @@ class WeChatBot(MediaCaptureMixin):
         persona = (ov.get("system_prompt")
                    or getattr(self, "system_prompt", "") or "").strip()
         messages = [{"role": "system", "content": persona}] if persona else []
-        # 回复风格纪律：运行时统一注入（与角色卡解耦——卡只管「她是谁」）。
-        # 位置紧跟人设、在重要记忆之前：仍属稳定前缀区，不破坏缓存布局。
-        if REPLY_STYLE_RULES:
-            messages.append({"role": "system", "content": REPLY_STYLE_RULES})
+        # 回复风格纪律：按当前会话生效的角色卡绑定风格注入。绑定卡优先
+        # （ov 恒带 reply_style_rules 键，空串 = 明确不注入），未绑定用活跃卡
+        # 的 self.reply_style_rules；位置紧跟人设，仍在稳定前缀区。
+        _reply_style = (ov["reply_style_rules"] if "reply_style_rules" in ov
+                        else getattr(self, "reply_style_rules", REPLY_STYLE_RULES))
+        if _reply_style:
+            messages.append({"role": "system", "content": _reply_style})
+        # 工具集提前到历史注入之前算：DeepSeek 服务端联网工具启用时，接口对
+        # 消息顺序校验更严（assistant 消息前必须有 user）。历史开头可能是
+        # 主动发起留下的 assistant（更早的 user 已被近期窗口挤掉），整条请求
+        # 会被 400 "an assistant message must follow a user message" 拒绝。
+        # 命中服务端工具时，本次请求跳过第一条 user 之前的 assistant 历史
+        # （只影响本次 payload，不动存储；local 模式路径保持原样）。
+        tools = self._vision_tools(chat_id, tool_only=tool_only,
+                                   force_no_reply=force_no_reply)
+        _ds_strict_hist = any(
+            isinstance(t, dict) and t.get("type") in DEEPSEEK_SERVER_TOOL_TYPES
+            for t in tools)
         if chat_id:
             # 历史注入：语义逐字对齐 call_chat_ai（system 之后、user 之前；
             # 有 time 字段带 [ts] 前缀，否则原文；不重排——_get_history 返回
             # 列表本身已按时间有序）
-            for h in self._get_history(chat_id):
+            _hist = self._get_history(chat_id)
+            if _ds_strict_hist:
+                _first_user = next((i for i, h in enumerate(_hist)
+                                    if h.get("role") == "user"), None)
+                _hist = _hist[_first_user:] if _first_user is not None else []
+            for h in _hist:
                 if "time" in h:
                     ts = h["time"]
                     msg_content = f"[{ts}] {h['content']}"
@@ -1994,6 +2236,27 @@ class WeChatBot(MediaCaptureMixin):
         _g_related = self._match_global_memory(_g_text)
         if _g_related:
             messages.append({"role": "system", "content": _g_related})
+        # 关系状态层（默认关，用户定案）：尾区注入，绝不进「人设+历史」稳定
+        # 前缀。签名（档位/话题/基调）没变只注一行短标记，变了才换长文案——
+        # 关系演化以天计，长文案几天才出现一次，缓存基本不掉。签名记忆只存
+        # 内存（_rel_inject_sig），重启后第一次注长文案无伤大雅。
+        if chat_id:
+            try:
+                from xiaoli_app.relationship_store import build_block
+                _rel_sig, _rel_long, _rel_short = build_block(self, chat_id)
+            except Exception:
+                _rel_sig = _rel_long = _rel_short = ""
+            if _rel_long:
+                if (getattr(self, "_rel_inject_sig", {}) or {})\
+                        .get(chat_id) == _rel_sig:
+                    messages.append({"role": "system",
+                                     "content": _rel_short})
+                else:
+                    messages.append({"role": "system",
+                                     "content": _rel_long})
+                    self._rel_inject_sig = dict(
+                        getattr(self, "_rel_inject_sig", {}) or {})
+                    self._rel_inject_sig[chat_id] = _rel_sig
         # 当前时间与状态层已移到所有可选尾区块之后（见下方「时间 + 状态」），
         # 让它们真正紧贴当前消息。
         # eager 态触发器清单注入（manage_reminder 配套）：尾区——清单变化
@@ -2053,11 +2316,7 @@ class WeChatBot(MediaCaptureMixin):
         # 逐字对齐 call_chat_ai：从最旧历史开始丢弃，保证单次请求不超模型上下文。
         messages = fit_messages_in_budget(
             messages, budget=getattr(self, "max_context_tokens", 100000))
-        # 工具按「每个工具单独注入」语义逐项声明——单一事实源在
-        # _vision_tools（任务/语音/闹钟/搜索/记忆检索各看各的开关；
-        # _vision_route 选提示词变体时复用同一套条件，防两处漂移）
-        tools = self._vision_tools(chat_id, tool_only=tool_only,
-                                   force_no_reply=force_no_reply)
+        # 工具集已在历史注入前算好（见上方 _ds_strict_hist）
         payload = {
             "model": model,
             "messages": messages,
@@ -2072,6 +2331,7 @@ class WeChatBot(MediaCaptureMixin):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        logger.debug(f"[搜索来源] 本轮: {self._search_source_note(chat_id)}")
         # 本次调用真正发出去的东西（按发生顺序）：群聊全接收模式据此判定
         # 「模型到底发没发」并逐条写历史。actions 在 try 之前初始化——异常
         # 路径也要把它带回上层，否则已发送的消息会被当成失败重发一遍。
@@ -2096,13 +2356,52 @@ class WeChatBot(MediaCaptureMixin):
         retry_on_text = strict and bool(getattr(self, "tool_reply_retry", True))
         reply_expected = not tool_only
         repaired = False
+        _ds_fallback_done = False
 
         try:
             for _round in range(VISION_TOOL_ROUNDS):
-                data = self._post_chat_completions(
-                    ov.get("ai_api_url") or self.vision_api_url, headers,
-                    payload, 60, label="vision",
-                    meta={"kind": "vision", "model": model, "messages": messages})
+                try:
+                    data = self._post_chat_completions(
+                        ov.get("ai_api_url") or self.vision_api_url, headers,
+                        payload, 60, label="vision",
+                        meta={"kind": "vision", "model": model,
+                              "messages": messages})
+                except ApiCallError as _e:
+                    _tools_now = payload.get("tools") or []
+                    _has_ds = any(
+                        isinstance(t, dict) and t.get("type") in DEEPSEEK_SERVER_TOOL_TYPES
+                        for t in _tools_now)
+                    if (not _ds_fallback_done and getattr(_e, "status", None) == 400
+                            and _has_ds):
+                        # 服务端联网工具声明被官方接口拒绝（参数/能力不匹配）：
+                        # 本次请求去掉服务端工具、补回本地 web_search/web_fetch
+                        # 重试一次；400 未产生生成，不重复计费。
+                        _ds_fallback_done = True
+                        _kept = [t for t in _tools_now
+                                 if not (isinstance(t, dict)
+                                         and t.get("type") in DEEPSEEK_SERVER_TOOL_TYPES)]
+                        _names = {str(((t or {}).get("function") or {}).get("name") or "")
+                                  for t in _kept
+                                  if isinstance(t, dict) and t.get("type") == "function"}
+                        if "web_search" not in _names:
+                            _kept.append(_web_search_tool_spec())
+                        if "web_fetch" not in _names:
+                            _kept.append(_web_fetch_tool_spec())
+                        payload["tools"] = _kept
+                        if _kept:
+                            payload["tool_choice"] = "auto"
+                        if "must follow a user message" in str(_e):
+                            # 这是消息顺序问题（历史开头缺 user），不是工具
+                            # 声明被拒；本地工具链路不校验这一条，回落仍可重试
+                            logger.warning(
+                                f"[DeepSeek联网] 请求消息顺序非法（{_e}），"
+                                "本次请求回落本地工具重试")
+                        else:
+                            logger.warning(
+                                f"[DeepSeek联网] 服务端工具声明被拒（{_e}），"
+                                "本次请求回落本地三源搜索重试")
+                        continue
+                    raise
                 choices = data.get("choices", [])
                 if not choices:
                     if actions:
@@ -2111,6 +2410,12 @@ class WeChatBot(MediaCaptureMixin):
                     logger.warning("视觉模型返回无 choices")
                     return None
                 message = choices[0].get("message", {}) or {}
+                _srv_calls = message.get("server_tool_calls") or []
+                if _srv_calls:
+                    _n_calls = sum(len((s or {}).get("calls") or [])
+                                   for s in _srv_calls if isinstance(s, dict))
+                    logger.info(f"[DeepSeek联网] 服务端工具调用 "
+                                f"{len(_srv_calls)} 步 / {_n_calls} 次")
                 tool_calls = message.get("tool_calls") or []
                 if not tool_calls:
                     content = strip_reply_prefix(
@@ -2152,6 +2457,9 @@ class WeChatBot(MediaCaptureMixin):
                             _rc = message.get("reasoning_content")
                             if isinstance(_rc, str) and _rc:
                                 _retry_msg["reasoning_content"] = _rc
+                            _stc = message.get("server_tool_calls")
+                            if _stc:
+                                _retry_msg["server_tool_calls"] = _stc
                             messages.append(_retry_msg)
                             messages.append({"role": "system",
                                              "content": TOOL_REPLY_RETRY_HINT})
@@ -2178,7 +2486,10 @@ class WeChatBot(MediaCaptureMixin):
                           "manage_reminder", "send_sticker",
                           "search_stickers", "set_reminder",
                           "save_global_memory", "send_image", "send_file",
-                          "send_message")]
+                          "send_message", "query_task_status",
+                          "cancel_task")
+                         and not str(_tool_call_name(tc) or "")\
+                             .startswith("ext_")]
                 if other:
                     fn = other[0].get("function", {}) or {}
                     return _finish({"kind": "tool_call",
@@ -2197,6 +2508,11 @@ class WeChatBot(MediaCaptureMixin):
                 _rc = message.get("reasoning_content")
                 if isinstance(_rc, str) and _rc:
                     assistant_msg["reasoning_content"] = _rc
+                _stc = message.get("server_tool_calls")
+                if _stc:
+                    # DeepSeek 服务端联网：多轮工具循环里回传 server_tool_calls，
+                    # 保留前一步读过的网页上下文（文档：丢弃仍可跑但上下文丢失）
+                    assistant_msg["server_tool_calls"] = _stc
                 messages.append(assistant_msg)
                 _actions_before = len(actions)
                 for tc in tool_calls:
@@ -2313,6 +2629,23 @@ class WeChatBot(MediaCaptureMixin):
                                 "content": str((_a or {}).get("file") or ""),
                             })
                         logger.info(f"[发文件] {chat_id!r} -> {tool_text[:80]}")
+                    elif name == "query_task_status":
+                        exec_fn = getattr(self, "_exec_query_task_status", None)
+                        tool_text = (exec_fn() if exec_fn is not None
+                                     else "任务桥在当前模式不可用")
+                        logger.info(f"[任务查询] -> {tool_text[:80]}")
+                    elif name == "cancel_task":
+                        exec_fn = getattr(self, "_exec_cancel_task", None)
+                        tool_text = (exec_fn(_tool_arg(tc, "task_id"))
+                                     if exec_fn is not None
+                                     else "任务桥在当前模式不可用")
+                        logger.info(f"[任务取消] -> {tool_text[:80]}")
+                    elif name.startswith("ext_"):
+                        # 扩展工具（ext_tools/ manifest）：参数校验 → 执行器
+                        # （http/script）→ 结果回填继续循环。执行器内部把一切
+                        # 异常折叠成错误文本，这里不再 try 包一层。
+                        tool_text = self._exec_ext_tool(name, tc)
+                        logger.info(f"[扩展工具] {name} -> {str(tool_text)[:80]}")
                     else:  # web_fetch（任务/提醒已在 other 分支返回）
                         url = _tool_arg(tc, "url")
                         if not url:
@@ -2417,10 +2750,12 @@ class WeChatBot(MediaCaptureMixin):
             {"role": "system",
              "content": ov.get("system_prompt") or self.system_prompt},
         ]
-        # 回复风格纪律：与 vision 链路同一份运行时常量、同一位置（紧跟人设），
-        # 保证降级/触发器回递时的说话方式不发生突变。
-        if REPLY_STYLE_RULES:
-            messages.append({"role": "system", "content": REPLY_STYLE_RULES})
+        # 回复风格纪律：与 vision 链路同一解析口径（绑定卡优先，空串不注入），
+        # 同一位置（紧跟人设），保证降级/触发器回递时的说话方式不发生突变。
+        _reply_style = (ov["reply_style_rules"] if "reply_style_rules" in ov
+                        else getattr(self, "reply_style_rules", REPLY_STYLE_RULES))
+        if _reply_style:
+            messages.append({"role": "system", "content": _reply_style})
         for h in self._get_history(chat_id):
             if "time" in h:
                 ts = h["time"]

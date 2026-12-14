@@ -42,6 +42,11 @@ REMOTE_EXCLUDED = frozenset({
     "quit_app", "win_hide", "pick_folder", "pick_file", "import_wallpaper",
     "reveal_path", "install_tianshu",
     "stop", "start_push_loop", "push", "notify", "bind_window", "bind_tray",
+    # 扩展工具的写/删/执行/密钥操作不进远程面（敏感操作不可远程调用）：
+    # manifest 增删改、测试执行（= 触发任意 HTTP/脚本）、密钥写入都只在
+    # 桌面端进行；ext_tool_list / ext_secret_list 只读清单仍可看
+    "ext_tool_save", "ext_tool_toggle", "ext_tool_delete", "ext_tool_test",
+    "ext_secret_set",
 })
 
 # webui 静态白名单：路径 → 文件名（assets 整目录放行——前端展示图）

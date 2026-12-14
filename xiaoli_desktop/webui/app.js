@@ -20,6 +20,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
 const S = {
   ui: null, misc: null, voice: null, overrides: {},
   providers: [], cards: [], activeCardId: "", editingCardId: "",
+  replyStyles: [],
   memChat: "", memMode: "overview", deepOffset: 0, deepQuery: "", memRows: [],
   trigRows: [], engineState: "loading", lastTrend: null, docsUrl: "",
 };
@@ -921,10 +922,15 @@ async function loadCards() {
   if (!r.ok) return;
   S.cards = r.cards || [];
   S.activeCardId = r.active_id || "";
+  try {
+    const rs = await API.list_reply_styles();
+    if (rs.ok) S.replyStyles = rs.styles || [];
+  } catch (e) { /* 风格库加载失败：下拉至少保留默认项 */ }
   $("#cardsCount").textContent = S.cards.length + " 张";
   renderCardList();
   if (!S.editingCardId && S.cards.length)
     fillCardForm(S.cards.find((c) => c.id === S.activeCardId) || S.cards[0]);
+  else renderReplyStyleOptions($("#cardReplyStyle").value || "default");
 }
 function renderCardList() {
   const box = $("#cardsList");
@@ -945,6 +951,7 @@ function fillCardForm(c) {
   $("#cardEmoji").value = c?.emoji || "";
   $("#cardNickname").value = c?.nickname || "小漓";
   $("#cardPrompt").value = c?.system_prompt || "";
+  renderReplyStyleOptions(c?.reply_style_id || "default");
   $("#cardTemp").value = c?.temperature ?? 0.7;
   $("#cardTopP").value = c?.top_p ?? 0.9;
   $("#cardHistory").value = c?.max_history ?? 1000;
@@ -963,6 +970,7 @@ function collectCard() {
     nickname: $("#cardNickname").value.trim() || "小漓",
     system_prompt: sp,
     chat_provider: old.chat_provider || "", chat_model: old.chat_model || "",
+    reply_style_id: $("#cardReplyStyle").value || "default",
     temperature: parseFloat($("#cardTemp").value) || 0.7,
     top_p: parseFloat($("#cardTopP").value) || 0.9,
     max_history: parseInt($("#cardHistory").value) || 1000,
@@ -1032,6 +1040,178 @@ function downloadText(filename, content, mime) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
+
+/* ---- 回复风格纪律库（角色卡绑定） ---- */
+function renderReplyStyleOptions(selected) {
+  const sel = $("#cardReplyStyle");
+  if (!sel) return;
+  const styles = (S.replyStyles && S.replyStyles.length) ? S.replyStyles
+    : [{ id: "default", name: "默认回复风格", builtin: true }];
+  const want = selected ?? (sel.value || "default");
+  const opts = styles.map((s) =>
+    `<option value="${esc(s.id)}">${esc(s.name)}${s.builtin ? "（内置）" : ""}</option>`);
+  opts.push('<option value="none">不注入这段纪律</option>');
+  sel.innerHTML = opts.join("");
+  // 未知 id（导入的卡引用了本机没有的风格）运行时回落默认，界面同样显示默认
+  sel.value = [...sel.options].some((o) => o.value === want) ? want : "default";
+}
+async function reloadReplyStyles() {
+  try {
+    const r = await API.list_reply_styles();
+    if (r.ok) S.replyStyles = r.styles || [];
+  } catch (e) { /* 保留旧缓存 */ }
+  renderReplyStyleOptions($("#cardReplyStyle").value || "default");
+  renderStyleList();
+}
+async function refreshCardsCacheOnly() {
+  try {
+    const r = await API.list_cards();
+    if (r.ok) { S.cards = r.cards || []; renderCardList(); }
+  } catch (e) { /* 忽略 */ }
+  await reloadReplyStyles();
+}
+function styleById(id) {
+  return (S.replyStyles || []).find((s) => s.id === id) || null;
+}
+let styleEditingId = "";
+let styleEditingBuiltin = false;
+let styleReassignId = "";
+function stylePreview(text) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t) return "（空正文：等同不注入）";
+  return t.length > 60 ? t.slice(0, 60) + "…" : t;
+}
+function renderStyleList() {
+  const box = $("#styleList");
+  if (!box) return;
+  const rows = (S.replyStyles || []).map((s) => `
+    <div class="style-item">
+      <div class="style-main">
+        <div><span class="style-name">${esc(s.name)}</span>${s.builtin ? '<span class="style-badge">内置默认</span>' : ""}${s.builtin && s.modified ? '<span class="style-badge">已修改正文</span>' : ""}</div>
+        <div class="style-desc">${esc(stylePreview(s.content))}</div>
+      </div>
+      <div class="form-btns">
+        <button class="mini-btn" data-style-act="edit" data-id="${esc(s.id)}">编辑</button>
+        ${s.builtin ? "" : `<button class="mini-btn ghost danger" data-style-act="del" data-id="${esc(s.id)}">删除</button>`}
+      </div>
+    </div>`).join("");
+  box.innerHTML = rows || '<small style="color:var(--muted)">还没有风格</small>';
+}
+function openStyleEditor(style, prefillContent) {
+  styleEditingId = style ? style.id : "";
+  styleEditingBuiltin = !!(style && style.builtin);
+  $("#styleEditor").hidden = false;
+  $("#styleEditorTitle").textContent = style
+    ? (style.builtin ? "编辑内置默认正文" : "编辑风格") : "新建风格";
+  const nameInput = $("#edStyleName");
+  nameInput.value = style ? style.name : "";
+  nameInput.disabled = styleEditingBuiltin;
+  $("#edStyleContent").value = style ? style.content : (prefillContent || "");
+  setTimeout(() => (styleEditingBuiltin ? $("#edStyleContent") : nameInput).focus(), 40);
+}
+async function saveStyleFromEditor() {
+  const content = $("#edStyleContent").value;
+  const name = $("#edStyleName").value.trim();
+  const payload = { content };
+  if (styleEditingId) {
+    payload.id = styleEditingId;
+    if (!styleEditingBuiltin) payload.name = name;
+  } else {
+    payload.name = name;
+  }
+  const r = await API.save_reply_style(payload);
+  if (!r.ok) { toast(r.error || "保存失败", "err"); return false; }
+  toast(styleEditingId ? "风格已保存" : "风格已创建", "ok");
+  $("#styleEditor").hidden = true;
+  await reloadReplyStyles();
+  return true;
+}
+function openReplyStyleManager() {
+  if (!S.replyStyles || !S.replyStyles.length) {
+    API.list_reply_styles().then((r) => {
+      if (r.ok) { S.replyStyles = r.styles || []; renderStyleList(); }
+    }).catch(() => {});
+  }
+  $("#styleEditor").hidden = true;
+  renderStyleList();
+  openModal("modalReplyStyles");
+}
+function openStyleReassign(styleId, usedCards) {
+  styleReassignId = styleId;
+  const target = styleById(styleId);
+  const others = (S.replyStyles || []).filter((s) => s.id !== styleId);
+  const opts = others.map((s) =>
+    `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")
+    + '<option value="none">不注入这段纪律</option>';
+  $("#styleReassignHint").textContent =
+    `「${target ? target.name : styleId}」正被以下 ${usedCards.length} 张角色卡引用。` +
+    "请为每张卡选择新的引用（或不注入）；改绑完成后将删除该风格。改动会对绑定了这些卡的会话一起生效。";
+  $("#styleReassignList").innerHTML = usedCards.map((c) => `
+    <div class="style-reassign-row">
+      <div class="sr-name">${esc(c.emoji || "🐟")} ${esc(c.name || c.id)}</div>
+      <select data-reassign-card="${esc(c.id)}">${opts}</select>
+    </div>`).join("");
+  openModal("modalStyleReassign");
+}
+async function confirmStyleReassign() {
+  const sels = $$("#styleReassignList select[data-reassign-card]");
+  if (!sels.length) { closeModal(); return; }
+  const btn = $("#btnStyleReassignOk");
+  btn.disabled = true;
+  try {
+    for (const sel of sels) {
+      const cardId = sel.dataset.reassignCard;
+      const g = await API.get_card(cardId);
+      if (!g.ok || !g.card) { toast(`读取角色卡失败：${cardId}`, "err"); return; }
+      const card = { ...g.card, reply_style_id: sel.value };
+      const r = await API.save_card(card);
+      if (!r.ok) { toast(r.error || "改绑失败", "err"); await refreshCardsCacheOnly(); return; }
+    }
+    const del = await API.delete_reply_style(styleReassignId);
+    if (!del.ok) { toast(del.error || "删除失败", "err"); await refreshCardsCacheOnly(); return; }
+    toast("已改绑引用并删除该风格", "ok");
+    closeModal();
+    await refreshCardsCacheOnly();
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("#btnReplyStyleManage").addEventListener("click", openReplyStyleManager);
+$("#btnStyleNew").addEventListener("click", () => openStyleEditor(null, ""));
+$("#btnStyleFromDefault").addEventListener("click", () => {
+  const d = styleById("default");
+  openStyleEditor(null, d ? d.content : "");
+});
+$("#btnStyleResetDefault").addEventListener("click", async () => {
+  if (!(await confirmModal("恢复默认正文", "把内置默认风格的正文恢复为出厂原文？基于它新建的自定义风格不受影响。"))) return;
+  const r = await API.reset_default_reply_style();
+  if (!r.ok) { toast(r.error || "恢复失败", "err"); return; }
+  toast("内置默认正文已恢复出厂原文", "ok");
+  await reloadReplyStyles();
+});
+$("#btnStyleSave").addEventListener("click", saveStyleFromEditor);
+$("#btnStyleCancel").addEventListener("click", () => { $("#styleEditor").hidden = true; });
+$("#styleList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-style-act]");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const style = styleById(id);
+  if (!style) return;
+  if (btn.dataset.styleAct === "edit") { openStyleEditor(style); return; }
+  if (btn.dataset.styleAct === "del") {
+    const r = await API.delete_reply_style(id);
+    if (r.ok) { toast("已删除风格", "ok"); await reloadReplyStyles(); return; }
+    if (r.in_use_by && r.in_use_by.length) {
+      // 先刷新风格列表（保证改绑下拉不含被删项），再弹改绑界面
+      await reloadReplyStyles();
+      openStyleReassign(id, r.in_use_by);
+      return;
+    }
+    toast(r.error || "删除失败", "err");
+  }
+});
+$("#btnStyleReassignCancel").addEventListener("click", () => openModal("modalReplyStyles"));
+$("#btnStyleReassignOk").addEventListener("click", confirmStyleReassign);
 
 /* ============================================================
    模型页
@@ -1698,10 +1878,18 @@ function refreshSettings() {
   $("#edFirstPrompt").textContent = m.first_prompt_path || "内置模板";
   $("#cbTaskBridge").checked = !!m.task_enabled;
   $("#cbWebSearch").checked = m.web_search_enabled !== false;
+  $$("#webSearchSrcSeg button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === (m.web_search_backend || "local")));
+  $("#webSearchAutoHint").hidden = (m.web_search_backend || "local") !== "auto";
   $("#cbNoReply").checked = !!m.no_reply_enabled;
   $("#cbGlobalMem").checked = !!m.global_memory_enabled;
   $("#cbSharedPool").checked = !!m.shared_pool_enabled;
   $("#cbPersonaState").checked = !!m.persona_state_enabled;
+  $("#cbRelationship").checked = !!m.relationship_enabled;
+  $("#cbQuietHours").checked = !!m.quiet_hours_enabled;
+  $("#spQuietStart").value = m.quiet_hours_start || "00:00";
+  $("#spQuietEnd").value = m.quiet_hours_end || "07:00";
+  $("#cbExtTools").checked = !!m.ext_tools_enabled;
   const trSeg = $("#toolReplySeg");
   if (trSeg) {
     [...trSeg.children].forEach((b) =>
@@ -1757,6 +1945,7 @@ function refreshSettings() {
     if (r.ok) $("#spRemoteUrl").value = r.url || "";
   });
   refreshStickerInfo();
+  refreshExtTools();
   $$("#fontSeg button").forEach((b) =>
     b.classList.toggle("active", b.dataset.v === (u.font_scale || "medium")));
   $$("#voiceSeg button").forEach((b) =>
@@ -1892,6 +2081,19 @@ $("#cbWebSearch").addEventListener("change", async (e) => {
   toast(r.ok ? (e.target.checked ? "联网搜索已开启" : "联网搜索已关闭") : "保存失败",
     r.ok ? "ok" : "err");
 });
+$("#webSearchSrcSeg").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  const v = btn.dataset.v === "auto" ? "auto" : "local";
+  const r = await API.save_config({ web_search_backend: v });
+  if (!r.ok) { toast("保存失败", "err"); return; }
+  $$("#webSearchSrcSeg button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === v));
+  $("#webSearchAutoHint").hidden = v !== "auto";
+  toast(v === "auto"
+    ? "已切到自动：DeepSeek 官方模型走服务端联网；注意该请求的 temperature / top_p 会被服务端忽略"
+    : "已切回仅本地三源搜索", "ok");
+});
 async function saveProxy() {
   const r = await API.save_config({ web_proxy: $("#edWebProxy").value.trim() });
   if (!r.ok) toast("保存失败", "err");
@@ -1931,6 +2133,225 @@ $("#cbPersonaState").addEventListener("change", async (e) => {
     ? "状态层已开启：小漓会随时段与情绪起伏（情绪定量每聊天 5 分钟一次，有少量成本）"
     : "状态层已关闭") : "保存失败", r.ok ? "ok" : "err");
 });
+/* ---- 关系状态层 ---- */
+$("#cbRelationship").addEventListener("change", async (e) => {
+  const r = await API.save_config({ relationship_enabled: e.target.checked });
+  toast(r.ok ? (e.target.checked
+    ? "关系层已开启：熟悉度随聊天慢慢生长（本地累计零成本；话题/基调搭状态层定量顺带产出）"
+    : "关系层已关闭") : "保存失败", r.ok ? "ok" : "err");
+});
+/* ---- 全局安静时段 ---- */
+$("#cbQuietHours").addEventListener("change", async (e) => {
+  const r = await API.save_config({ quiet_hours_enabled: e.target.checked });
+  toast(r.ok ? (e.target.checked ? "安静时段已开启：夜里只留触发器，其余到点自动恢复"
+    : "安静时段已关闭") : "保存失败", r.ok ? "ok" : "err");
+});
+async function saveQuietWindow() {
+  const r = await API.save_config({
+    quiet_hours_start: $("#spQuietStart").value || "00:00",
+    quiet_hours_end: $("#spQuietEnd").value || "07:00",
+  });
+  if (r.ok) toast("安静时段已保存", "ok");
+}
+$("#spQuietStart").addEventListener("change", saveQuietWindow);
+$("#spQuietEnd").addEventListener("change", saveQuietWindow);
+/* ---- 扩展工具 ---- */
+let extEditingFile = "";   // 正在编辑的 manifest 文件名（改名编辑时用于删旧）
+let extEditingEnabled = true;
+let extEditingExecOrig = null;
+$("#cbExtTools").addEventListener("change", async (e) => {
+  const r = await API.save_config({ ext_tools_enabled: e.target.checked });
+  if (r.ok) { toast(e.target.checked ? "扩展工具已开启" : "扩展工具已关闭", "ok"); refreshExtTools(); }
+  else toast("保存失败", "err");
+});
+$("#btnExtRefresh").addEventListener("click", refreshExtTools);
+$("#btnExtNew").addEventListener("click", () => openExtEditor(null));
+$("#btnExtCancel").addEventListener("click", () => { $("#extEditor").hidden = true; });
+$("#extKindSeg").addEventListener("click", segPicker("extKindSeg"));
+$("#extExecSeg").addEventListener("click", (e) => {
+  segPicker("extExecSeg")(e);
+  const v = $("#extExecSeg .active")?.dataset.v || "http";
+  $("#extHttpFields").hidden = v !== "http";
+  $("#extScriptFields").hidden = v !== "script";
+});
+$("#extMethodSeg").addEventListener("click", segPicker("extMethodSeg"));
+$("#btnExtSave").addEventListener("click", saveExtTool);
+$("#btnExtTest").addEventListener("click", async () => {
+  // 编辑器里的「测试运行」= 先落盘再跑（测试走保存后的工具，参数取运行时同款校验）
+  if (!(await saveExtTool())) return;
+  if (!extEditingFile) return;
+  const r = await API.ext_tool_list();
+  const t = (r.tools || []).find((x) => x.file === extEditingFile);
+  if (t) await runExtTest(t);
+});
+$("#btnExtSecrets").addEventListener("click", async () => {
+  const p = $("#extSecrets");
+  p.hidden = !p.hidden;
+  if (!p.hidden) refreshSecrets();
+});
+$("#btnSecretSave").addEventListener("click", async () => {
+  const name = $("#edSecretName").value.trim();
+  const value = $("#edSecretValue").value;
+  if (!name) { toast("密钥名不能为空", "err"); return; }
+  const r = await API.ext_secret_set(name, value);
+  toast(r.ok ? `密钥 ${name} 已保存（DPAPI 加密落盘）` : (r.error || "保存失败"),
+    r.ok ? "ok" : "err");
+  if (r.ok) { $("#edSecretValue").value = ""; refreshSecrets(); }
+});
+function segPicker(id) {
+  return (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    [...document.getElementById(id).children].forEach((b) =>
+      b.classList.toggle("active", b === btn));
+  };
+}
+async function refreshExtTools() {
+  let r;
+  try { r = await API.ext_tool_list(); }
+  catch (e) { $("#extToolCount").textContent = "工具清单加载失败：" + (e?.message || e); return; }
+  if (!r.ok) { $("#extToolCount").textContent = "工具清单加载失败"; return; }
+  $("#extToolDir").textContent = "目录：" + (r.dir || "");
+  $("#extToolCount").textContent =
+    `${r.tools.length} 个工具（目录内 manifest；改动保存后下一轮请求即生效）`;
+  const errBox = $("#extToolErrors");
+  errBox.hidden = !(r.errors || []).length;
+  errBox.innerHTML = (r.errors || [])
+    .map((line) => `<small style="color:var(--warn,#e8b34b)">⚠ ${esc(line)}</small>`)
+    .join("<br>");
+  $("#extToolList").innerHTML = r.tools.map((t) => `
+    <div class="ext-tool-item">
+      <div class="ext-tool-main">
+        <b>${esc(t.tool_name)}</b>${t.enabled ? "" : ' <span class="ext-off">已停用</span>'}
+        <small>｜${esc(t.kind === "action" ? "action" : "query")}｜${esc(t.exec?.type === "script" ? "脚本 " + (t.exec?.script || "") : (t.exec?.type || "").toUpperCase())}</small>
+        <div class="ext-desc">${esc(t.description)}</div>
+      </div>
+      <div class="form-btns">
+        <button class="mini-btn" data-act="test" data-f="${esc(t.file)}">测试</button>
+        <button class="mini-btn" data-act="edit" data-f="${esc(t.file)}">编辑</button>
+        <button class="mini-btn" data-act="toggle" data-f="${esc(t.file)}" data-v="${t.enabled ? "0" : "1"}">${t.enabled ? "停用" : "启用"}</button>
+        <button class="mini-btn ghost" data-act="del" data-f="${esc(t.file)}">删除</button>
+      </div>
+    </div>`).join("")
+    || '<small style="color:var(--muted)">目录里还没有工具——点「新建工具」装第一个（支持 HTTP 接口与本地 .py 脚本）</small>';
+}
+$("#extToolList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const f = btn.dataset.f, act = btn.dataset.act;
+  if (act === "edit") {
+    const r = await API.ext_tool_list();
+    const t = (r.tools || []).find((x) => x.file === f);
+    if (t) openExtEditor(t);
+  } else if (act === "toggle") {
+    const r = await API.ext_tool_toggle(f, btn.dataset.v === "1");
+    if (r.ok) { toast(btn.dataset.v === "1" ? "已启用" : "已停用", "ok"); refreshExtTools(); }
+    else toast(r.error || "操作失败", "err");
+  } else if (act === "del") {
+    if (!(await confirmModal("删除扩展工具", `确定删除工具文件 ${esc(f)}？该操作不可撤销。`))) return;
+    const r = await API.ext_tool_delete(f);
+    if (r.ok) { toast("已删除", "ok"); refreshExtTools(); }
+    else toast(r.error || "删除失败", "err");
+  } else if (act === "test") {
+    const r = await API.ext_tool_list();
+    const t = (r.tools || []).find((x) => x.file === f);
+    if (!t) return;
+    openExtEditor(t);
+    await runExtTest(t);
+  }
+});
+function extEditorManifest() {
+  const kind = $("#extKindSeg .active")?.dataset.v || "query";
+  const execType = $("#extExecSeg .active")?.dataset.v || "http";
+  const j = (id, fb) => {
+    const raw = ($(id).value || "").trim();
+    if (!raw) return fb;
+    try { return JSON.parse(raw); } catch { throw new Error(`${id} 不是合法 JSON`); }
+  };
+  // parse_manifest 从 exec.timeout_s / exec.output_cap 读（文档口径），
+  // 两个字段必须写回 exec 里面；同类型编辑时保留 exec 上未识别的字段。
+  const keep = extEditingExecOrig && extEditingExecOrig.type === execType
+    ? extEditingExecOrig : {};
+  const timeout_s = Number($("#edExtTimeout").value || 15);
+  const output_cap = Number($("#edExtCap").value || 2000);
+  const exec = execType === "http" ? {
+    ...keep,
+    type: "http",
+    url: $("#edExtUrl").value.trim(),
+    method: $("#extMethodSeg .active")?.dataset.v || "GET",
+    headers: j("#edExtHeaders", {}),
+    query: j("#edExtQuery", {}),
+    body: j("#edExtBody", null),
+    timeout_s, output_cap,
+  } : { ...keep, type: "script", script: $("#edExtScript").value.trim(),
+        timeout_s, output_cap };
+  return {
+    name: $("#edExtName").value.trim(),
+    description: $("#edExtDesc").value.trim(),
+    kind,
+    params: j("#edExtParams", {}),
+    exec,
+    enabled: extEditingEnabled,
+  };
+}
+function openExtEditor(t) {
+  extEditingFile = t?.file || "";
+  extEditingEnabled = t ? t.enabled !== false : true;
+  extEditingExecOrig = t?.exec ? JSON.parse(JSON.stringify(t.exec)) : null;
+  $("#extEditor").hidden = false;
+  $("#edExtName").value = t?.name || "";
+  $("#edExtDesc").value = t?.description || "";
+  [...$("#extKindSeg").children].forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === (t?.kind || "query")));
+  const exec = t?.exec || { type: "http" };
+  [...$("#extExecSeg").children].forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === (exec.type || "http")));
+  $("#extHttpFields").hidden = exec.type !== "http";
+  $("#extScriptFields").hidden = exec.type !== "script";
+  [...$("#extMethodSeg").children].forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === (exec.method || "GET")));
+  $("#edExtUrl").value = exec.url || "";
+  $("#edExtScript").value = exec.script || "";
+  const jfill = (id, v) => { $(id).value = v && Object.keys(v).length ? JSON.stringify(v, null, 1) : ""; };
+  jfill("#edExtParams", t?.params);
+  jfill("#edExtHeaders", exec.headers);
+  jfill("#edExtQuery", exec.query);
+  jfill("#edExtBody", exec.body);
+  $("#edExtTimeout").value = t?.timeout_s ?? 15;
+  $("#edExtCap").value = t?.output_cap ?? 2000;
+  $("#edExtTestOut").textContent = "（未运行）";
+}
+async function saveExtTool() {
+  let manifest;
+  try { manifest = extEditorManifest(); }
+  catch (e) { toast(String(e.message || e), "err"); return false; }
+  const r = await API.ext_tool_save(manifest, extEditingFile);
+  if (r.ok) {
+    toast(`工具 ${manifest.name} 已保存（ext_ 前缀自动加）`, "ok");
+    extEditingFile = r.file;
+    extEditingExecOrig = JSON.parse(JSON.stringify(manifest.exec));
+    refreshExtTools();
+    return true;
+  }
+  toast(r.error || "保存失败", "err");
+  return false;
+}
+async function runExtTest(t) {
+  const out = $("#edExtTestOut");
+  out.textContent = "运行中…";
+  const params = {};
+  for (const [k, v] of Object.entries(t.params || {})) {
+    params[k] = v.type === "number" ? 1 : v.type === "boolean" ? true : "test";
+  }
+  const r = await API.ext_tool_test(t.file, params);
+  out.textContent = r.ok ? (r.output || "（空输出）") : `失败：${r.error || ""}`;
+}
+async function refreshSecrets() {
+  const r = await API.ext_secret_list();
+  $("#secretList").innerHTML = r.ok && (r.names || []).length
+    ? r.names.map((n) => `<small>• ${esc(n.name)}（已设置）</small>`).join("<br>")
+    : '<small>还没有密钥。工具 manifest 里用 ${secrets.名} 引用，运行时解密、永不进日志</small>';
+}
 /* ---- 工具化回复（严格 / 兼容） ---- */
 $("#toolReplySeg").addEventListener("click", async (e) => {
   const btn = e.target.closest("button");

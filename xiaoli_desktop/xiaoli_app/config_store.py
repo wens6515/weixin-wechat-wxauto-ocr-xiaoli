@@ -29,11 +29,11 @@ from xiaoli_app.memory_store import _atomic_write_json, memory_key
 logger = logging.getLogger("xiaoli")
 
 # per-chat 功能覆盖的三态例外：功能名白名单（voice 语音发送 / web_search
-# 联网搜索 / task 任务桥 / state_watch 状态监视）。存储结构
+# 联网搜索 / task 任务桥 / state_watch 状态监视 / ext_tools 扩展工具）。存储结构
 # {memory_key(聊天): {功能名: bool}}——缺省/无条目 = 跟随全局，true = 强制开，
 # false = 强制关。全局开关（task_enabled 等）仍是总闸，语义见
 # WeChatBot.feature_enabled / voice_state。
-FEATURE_KEYS = ("voice", "web_search", "task", "state_watch")
+FEATURE_KEYS = ("voice", "web_search", "task", "state_watch", "ext_tools")
 
 
 def sanitize_feature_overrides(cfg):
@@ -281,6 +281,9 @@ AI_DEFAULTS = {
     # 联网搜索工具开关：关闭后 call_vision_api 不再声明 web_search/web_fetch
     # （模型看不到就不会调用）；已开启时的搜索行为不受影响。
     "web_search_enabled": True,
+    # 联网搜索来源（3.6.0）：local（默认，本地三源）/ auto（当前会话走
+    # DeepSeek 官方端点 + deepseek-flash 系模型时改用服务端联网工具）
+    "web_search_backend": "local",
     # 智能静默（no_reply 工具）：开启后模型可对明显不需要接话的消息选择
     # 不回复（工具随开关声明/隐藏）。静默路径会点输入框清红圈 + 记
     # [已读未回复]，不会漏处理。默认关。
@@ -527,6 +530,7 @@ CARD_TEMPLATE = {
     "temperature": 0.7,
     "top_p": 0.9,
     "max_history": 1000,
+    "reply_style_id": "default",
 }
 
 
@@ -677,7 +681,7 @@ def _fallback_provider(cfg):
     return None
 
 
-def project_config(cfg, card):
+def project_config(cfg, card, cards_dir=None):
     """根据 providers + 活跃卡重建旧字段投影。返回新 cfg（原 cfg 不变）。
 
     单模型化：视觉/分类统一走 chat provider 端点（vision_api_url/key 沿用
@@ -708,6 +712,12 @@ def project_config(cfg, card):
     out["chat_temperature"] = card.get("temperature", out.get("chat_temperature", 0.7))
     out["chat_top_p"] = card.get("top_p", out.get("chat_top_p", 0.9))
     out["max_history"] = card.get("max_history", out.get("max_history", 1000))
+    # 回复风格纪律：卡 → 风格库解析成正文（none → 空串 = 不注入；未知 id 回落
+    # 默认）。cards_dir 缺席（旧调用/单测）时按内置默认解析，调用方若已显式
+    # 解析好正文可自行覆盖。
+    from xiaoli_app import reply_style_store
+    out["reply_style_rules"] = reply_style_store.resolve(
+        cards_dir, (card or {}).get("reply_style_id") or "default")
     return out
 
 
@@ -758,6 +768,7 @@ def _project_chat_bindings(cfg, cards_dir):
     bindings = cfg.get("chat_card_bindings") or {}
     if not isinstance(bindings, dict) or not bindings:
         return {}
+    from xiaoli_app import reply_style_store
     params = {}
     for chat, cid in bindings.items():
         cid = str(cid or "").strip()
@@ -777,6 +788,7 @@ def _project_chat_bindings(cfg, cards_dir):
             "temperature": card.get("temperature"),
             "top_p": card.get("top_p"),
             "max_history": card.get("max_history"),
+            "reply_style_rules": reply_style_store.resolve_card(cards_dir, card),
         }
         # 兼容旧口径（键曾归一化）：同一份参数在归一化键下也能查到，
         # 让升级前保存的绑定继续生效，不必要求用户重设。
@@ -889,6 +901,9 @@ def load_config_store(path="config.json", cards_dir="cards"):
     for k, v in AI_DEFAULTS.items():
         if k not in cfg:
             cfg[k] = v
+    # 联网搜索来源：只接受 local / auto，脏值回落 local（默认）
+    _wsb = str(cfg.get("web_search_backend") or "local").strip().lower()
+    cfg["web_search_backend"] = _wsb if _wsb in ("local", "auto") else "local"
     # 二期新增默认：天枢安装/首轮提示词（小白引导用）
     for k, v in {
         "first_prompt_path": "",  # 空 = 用内置模板（build_first_prompt）；非空且文件存在时优先读文件
@@ -958,7 +973,7 @@ def load_config_store(path="config.json", cards_dir="cards"):
     # 五步引导。用户也可以从设置页重新运行引导（onboarding_reset）。
     if "onboarding_done" not in cfg:
         cfg["onboarding_done"] = bool(existed)
-    cfg = project_config(cfg, card)
+    cfg = project_config(cfg, card, cards_dir)
     # per-chat 绑定清洗 + 参数投影（派生数据：内存可用、save_config 落盘时剥离）
     sanitize_chat_bindings(cfg, cards_dir)
     cfg["chat_card_params"] = _project_chat_bindings(cfg, cards_dir)

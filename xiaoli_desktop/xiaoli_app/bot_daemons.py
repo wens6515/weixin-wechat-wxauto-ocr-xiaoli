@@ -413,6 +413,33 @@ class MemoryCompressor(threading.Thread):
                     f"（重要 +{len(important)}，索引 +{len(index)}）")
 
 
+def parse_hm(text):
+    """「HH:MM」→ 当日分钟数；不合法返回 None。"""
+    try:
+        h, m = str(text or "").strip().split(":", 1)
+        h, m = int(h), int(m)
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def in_quiet_window(enabled, start, end, now=None):
+    """安静时段判定（模块级，主动发起与全局安静时段共用一套口径）：
+    默认关；开时支持跨午夜（23:00~08:00）；起止相等视为没配好 = 不安静。"""
+    if not enabled:
+        return False
+    s, e = parse_hm(start), parse_hm(end)
+    if s is None or e is None or s == e:
+        return False
+    t = time.localtime(time.time() if now is None else now)
+    cur = t.tm_hour * 60 + t.tm_min
+    if s < e:
+        return s <= cur < e
+    return cur >= s or cur < e
+
+
 class ProactiveScheduler(threading.Thread):
     """主动发起对话的到期扫描线程（只算时间、只投队列）。
 
@@ -460,28 +487,15 @@ class ProactiveScheduler(threading.Thread):
 
     @staticmethod
     def _parse_hm(text):
-        try:
-            h, m = str(text or "").strip().split(":", 1)
-            h, m = int(h), int(m)
-            if 0 <= h <= 23 and 0 <= m <= 59:
-                return h * 60 + m
-        except (ValueError, TypeError):
-            pass
-        return None
+        return parse_hm(text)
 
     def _quiet_now(self, now=None):
         """安静时段：默认关；开时支持跨午夜（23:00~08:00）。"""
-        if not getattr(self.bot, "proactive_quiet_enabled", False):
-            return False
-        start = self._parse_hm(getattr(self.bot, "proactive_quiet_start", "23:00"))
-        end = self._parse_hm(getattr(self.bot, "proactive_quiet_end", "08:00"))
-        if start is None or end is None or start == end:
-            return False
-        t = time.localtime(time.time() if now is None else now)
-        cur = t.tm_hour * 60 + t.tm_min
-        if start < end:
-            return start <= cur < end
-        return cur >= start or cur < end
+        return in_quiet_window(
+            bool(getattr(self.bot, "proactive_quiet_enabled", False)),
+            getattr(self.bot, "proactive_quiet_start", "23:00"),
+            getattr(self.bot, "proactive_quiet_end", "08:00"),
+            now=now)
 
     def _candidates(self, now):
         """候选会话：记忆里出现过、最近 active_days 天有消息、按需排除群聊。
@@ -523,6 +537,12 @@ class ProactiveScheduler(threading.Thread):
 
     def _scan_once(self, now):
         bot = self.bot
+        # 全局安静时段：主动发起整体停投——队列不积压（夜里积一批清晨
+        # 一口气判完会变成「早安连环搭话」），到点后按随机区间自然重启
+        if in_quiet_window(getattr(bot, "quiet_hours_enabled", False),
+                           getattr(bot, "quiet_hours_start", "00:00"),
+                           getattr(bot, "quiet_hours_end", "07:00"), now=now):
+            return
         idle_need = max(0.0, float(getattr(bot, "proactive_idle_minutes", 10))) * 60
         cooldown = max(0.0, float(
             getattr(bot, "proactive_cooldown_minutes", 30))) * 60

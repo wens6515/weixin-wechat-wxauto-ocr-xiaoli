@@ -179,6 +179,7 @@ _ALLOWED_KEYS = {
     "segment_wait_enabled", "segment_wait_seconds",
     "segment_jitter_enabled", "segment_jitter_min", "segment_jitter_max",
     "file_storage_path", "web_search_enabled", "web_proxy", "task_enabled",
+    "web_search_backend",
     "state_watch_enabled", "model_trigger_manage", "sticker_mode",
     "voice_mode", "tts_endpoint", "tts_timeout_seconds", "voice_max_seconds",
     "voice_profiles", "active_voice_profile_id",
@@ -190,6 +191,10 @@ _ALLOWED_KEYS = {
     "followup_enabled", "followup_delay_min", "followup_delay_max",
     "followup_cooldown_minutes", "followup_daily_max", "followup_private_only",
     "group_reply_mode",
+    # 3.6.0：关系状态层 / 全局安静时段 / 扩展工具
+    "relationship_enabled",
+    "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
+    "ext_tools_enabled",
     "proactive_enabled", "proactive_interval_min", "proactive_interval_max",
     "proactive_idle_minutes", "proactive_cooldown_minutes",
     "proactive_private_only", "proactive_active_days",
@@ -206,7 +211,7 @@ _ALLOWED_KEYS = {
 # 注意 no_reply/global_memory/shared_pool 是工具声明开关——热写后下一轮
 # 请求的 tools 数组即变（前缀缓存整条作废一次，属设置变更的正常代价）。
 _BOT_HOT_KEYS = {
-    "web_search_enabled", "task_enabled", "state_watch_enabled",
+    "web_search_enabled", "web_search_backend", "task_enabled",
     "model_trigger_manage", "sticker_mode",
     "memory_deep_enabled", "memory_compress_enabled", "memory_keep_recent",
     "memory_compress_batch", "memory_important_max", "memory_rolling_step",
@@ -222,6 +227,10 @@ _BOT_HOT_KEYS = {
     "followup_enabled", "followup_delay_min", "followup_delay_max",
     "followup_cooldown_minutes", "followup_daily_max", "followup_private_only",
     "group_reply_mode",
+    # 3.6.0：与 _ALLOWED_KEYS 同步（save_config 热写 bot 同名属性）
+    "relationship_enabled",
+    "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
+    "ext_tools_enabled",
     "proactive_enabled", "proactive_interval_min", "proactive_interval_max",
     "proactive_idle_minutes", "proactive_cooldown_minutes",
     "proactive_private_only", "proactive_active_days",
@@ -719,6 +728,7 @@ class BridgeApi:
             "bot_nickname": cfg.get("bot_nickname", "小漓"),
             "start_paused": cfg.get("start_paused", True),
             "web_search_enabled": cfg.get("web_search_enabled", True),
+            "web_search_backend": cfg.get("web_search_backend", "local"),
             "task_enabled": cfg.get("task_enabled", False),
             "state_watch_enabled": cfg.get("state_watch_enabled", False),
             "model_trigger_manage": cfg.get("model_trigger_manage", "off"),
@@ -732,6 +742,13 @@ class BridgeApi:
             "persona_state_enabled": bool(cfg.get("persona_state_enabled", False)),
             "tool_reply_mode": cfg.get("tool_reply_mode", "compat"),
             "tool_reply_retry": bool(cfg.get("tool_reply_retry", True)),
+            # 3.6.0 新开关必须出现在回显里（同款真机事故：保存生效但回显
+            # 缺键 → 设置页永远显示关，用户以为开关坏了）
+            "relationship_enabled": bool(cfg.get("relationship_enabled", False)),
+            "quiet_hours_enabled": bool(cfg.get("quiet_hours_enabled", False)),
+            "quiet_hours_start": cfg.get("quiet_hours_start", "00:00"),
+            "quiet_hours_end": cfg.get("quiet_hours_end", "07:00"),
+            "ext_tools_enabled": bool(cfg.get("ext_tools_enabled", False)),
             "media_wait_mode": cfg.get("media_wait_mode", "fixed"),
             "media_wait_seconds": cfg.get("media_wait_seconds", 10),
             "media_wait_quiet_seconds": cfg.get("media_wait_quiet_seconds", 5),
@@ -791,6 +808,10 @@ class BridgeApi:
         applied = [k for k in patch if k in _ALLOWED_KEYS]
         for k in applied:
             cfg[k] = patch[k]
+        if "web_search_backend" in applied:
+            _wsb = str(cfg.get("web_search_backend") or "local").strip().lower()
+            cfg["web_search_backend"] = _wsb if _wsb in ("local", "auto") else "local"
+            patch = dict(patch, web_search_backend=cfg["web_search_backend"])
         if "chat_feature_overrides" in applied:
             # 键归一化对齐旧 UI：memory_key（剥引号变体与空白）
             from .memory_store import memory_key
@@ -822,6 +843,163 @@ class BridgeApi:
         if {"remote_enabled", "remote_lan", "remote_port"} & set(applied):
             self.sync_remote_server()
         return {"ok": True, "applied": applied, "bot_hot": hot}
+
+    # ---------- 扩展工具管理（3.6.0，设置页管理区数据源） ----------
+
+    @staticmethod
+    def _ext_mod():
+        from xiaoli_app import ext_tools as ext_mod
+        return ext_mod
+
+    def _ext_dir(self):
+        return self._ext_mod().default_ext_tools_dir()
+
+    def _ext_secrets_plain(self):
+        """cfg.ext_secrets → 解密后的明文表（执行/测试用；永不回传前端）。"""
+        out = {}
+        for k, v in (self.ctx.cfg.get("ext_secrets") or {}).items():
+            s = str(v or "")
+            if s.startswith("dpapi:"):
+                try:
+                    s = config_store._decrypt_secret(s) or ""
+                except Exception:
+                    s = ""
+            out[str(k)] = s
+        return out
+
+    @_safe
+    def ext_tool_list(self) -> dict:
+        """扩展工具清单 + 载入错误 + 目录路径。坏 manifest 不阻断列表——
+        原样把错误行带给管理页让用户修。"""
+        mod = self._ext_mod()
+        d = self._ext_dir()
+        specs, errors = mod.load_ext_tools(d)
+        tools = [{
+            "file": os.path.basename(s.source),
+            "name": s.name,
+            "tool_name": s.tool_name,
+            "description": s.description,
+            "kind": s.kind,
+            "params": s.params,
+            "enabled": bool(getattr(s, "enabled", True)),
+            "timeout_s": s.timeout_s,
+            "output_cap": s.output_cap,
+            "exec": s.exec,
+        } for s in specs]
+        return {"ok": True, "dir": d, "tools": tools, "errors": errors,
+                "global_enabled": bool(
+                    self.ctx.cfg.get("ext_tools_enabled", False))}
+
+    @_safe
+    def ext_tool_save(self, manifest: dict, original_file: str = "") -> dict:
+        """新增/更新扩展工具：先过与运行时同一套校验（坏 manifest 拒绝落
+        盘），通过后写 ext_tools/<name>.json。original_file 非空且与目标
+        文件名不同 = 改名编辑，删旧文件（用户在管理页点的保存，即确认）。"""
+        mod = self._ext_mod()
+        if not isinstance(manifest, dict):
+            return {"ok": False, "error": "manifest 必须是对象"}
+        spec, err = mod.parse_manifest(manifest)
+        if err:
+            return {"ok": False, "error": err}
+        d = self._ext_dir()
+        os.makedirs(d, exist_ok=True)
+        target = os.path.join(d, spec.name + ".json")
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, target)
+        old = os.path.basename(str(original_file or "").strip())
+        if old and old != os.path.basename(target) \
+                and old.lower().endswith(".json"):
+            old_path = os.path.join(d, old)
+            if os.path.isfile(old_path):
+                os.remove(old_path)
+        return {"ok": True, "file": os.path.basename(target)}
+
+    @_safe
+    def ext_tool_toggle(self, fname: str, enabled: bool) -> dict:
+        """启停单个扩展工具（改 manifest 的 enabled 位）。"""
+        mod = self._ext_mod()
+        name = os.path.basename(str(fname or "").strip())
+        if not name.lower().endswith(".json") or name != str(fname or "").strip():
+            return {"ok": False, "error": "文件名不合法"}
+        path = os.path.join(self._ext_dir(), name)
+        if not os.path.isfile(path):
+            return {"ok": False, "error": "文件不存在"}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:
+            return {"ok": False, "error": f"读取失败：{e}"}
+        manifest["enabled"] = bool(enabled)
+        spec, err = mod.parse_manifest(manifest)
+        if err:
+            return {"ok": False, "error": err}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return {"ok": True}
+
+    @_safe
+    def ext_tool_delete(self, fname: str) -> dict:
+        """删除扩展工具 manifest（管理页按钮 = 用户确认；只删 ext_tools
+        目录内的 .json，防路径逃逸）。"""
+        name = os.path.basename(str(fname or "").strip())
+        if not name.lower().endswith(".json") or name != str(fname or "").strip():
+            return {"ok": False, "error": "文件名不合法"}
+        path = os.path.join(self._ext_dir(), name)
+        if not os.path.isfile(path):
+            return {"ok": False, "error": "文件不存在"}
+        os.remove(path)
+        return {"ok": True}
+
+    @_safe
+    def ext_tool_test(self, fname: str, params: dict) -> dict:
+        """管理页「测试运行」：按运行时同一条路径执行一次（http/script，
+        不碰微信窗口）。输出截到 2000 字回显。"""
+        mod = self._ext_mod()
+        name = os.path.basename(str(fname or "").strip())
+        spec = next((s for s in mod.load_ext_tools(self._ext_dir())[0]
+                     if os.path.basename(s.source) == name), None)
+        if spec is None:
+            return {"ok": False, "error": "工具不存在或加载失败"}
+        params = params if isinstance(params, dict) else {}
+        p, err = mod.validate_params(spec, params)
+        if err:
+            return {"ok": False, "error": f"参数有误：{err}"}
+        text = mod.execute(spec, p or {}, self._ext_secrets_plain(),
+                           proxy=str(self.ctx.cfg.get("web_proxy") or ""))
+        return {"ok": True, "output": str(text)[:2000]}
+
+    @_safe
+    def ext_secret_set(self, name: str, value: str) -> dict:
+        """写一个扩展工具密钥（DPAPI 加密落盘；明文只在内存）。空 value =
+        删除该密钥。回显只给掩码。"""
+        name = str(name or "").strip()
+        if not re.match(r"^[A-Za-z0-9_]{1,40}$", name):
+            return {"ok": False, "error": "密钥名只允许字母/数字/下划线（≤40）"}
+        cfg = self.ctx.cfg
+        secrets = dict(cfg.get("ext_secrets") or {})
+        value = str(value or "")
+        if not value:
+            secrets.pop(name, None)
+        else:
+            secrets[name] = config_store._encrypt_secret(value)
+        cfg["ext_secrets"] = secrets
+        config_store.save_config(cfg, self.ctx.cfg_path)
+        bot = getattr(self.ctx.engine, "bot", None)
+        if bot is not None:
+            bot.ext_secrets = dict(secrets)
+        return {"ok": True}
+
+    @_safe
+    def ext_secret_list(self) -> dict:
+        """密钥名清单（值掩码，绝不回传明文）。"""
+        secrets = self.ctx.cfg.get("ext_secrets") or {}
+        return {"ok": True,
+                "names": [{"name": k, "set": bool(str(v or "").strip())}
+                          for k, v in sorted(secrets.items())]}
 
     def _apply_nickname_to_card(self, name: str) -> bool:
         """把微信名称写进**活跃角色卡**（昵称的事实源）。
@@ -1088,10 +1266,14 @@ class BridgeApi:
             return {"ok": False, "error": "卡片不存在"}
         cfg = self.ctx.cfg
         cfg["active_card_id"] = str(card_id)
+        from xiaoli_app import reply_style_store
+        style_text = reply_style_store.resolve_card(self.ctx.cards_dir, card)
+        cfg["reply_style_rules"] = style_text
         config_store.save_config(cfg, self.ctx.cfg_path)
         applied = False
         try:
-            applied = bool(self.ctx.engine.apply_role(card, cfg.get("providers")))
+            applied = bool(self.ctx.engine.apply_role(
+                card, cfg.get("providers"), reply_style_rules=style_text))
         except Exception:
             applied = False
         return {"ok": True, "hot_applied": applied}
@@ -1105,6 +1287,65 @@ class BridgeApi:
     def import_card(self, data) -> dict:
         saved = cs_import_card(self.ctx.cards_dir, data)
         return {"ok": True, "card": saved}
+
+    # ---------- 回复风格纪律库（3.6.0，角色卡页面管理） ----------
+
+    @_safe
+    def list_reply_styles(self) -> dict:
+        from xiaoli_app import reply_style_store as rs
+        return {"ok": True, "styles": rs.list_styles(self.ctx.cards_dir)}
+
+    @_safe
+    def save_reply_style(self, style: dict) -> dict:
+        """新建（无 id）或更新（有 id）一条风格。默认条只能改正文（name 忽略）；
+        自定义条可改名/改正文。保存后重投影热推送（引用它的卡下一轮即生效）。"""
+        from xiaoli_app import reply_style_store as rs
+        if not isinstance(style, dict):
+            return {"ok": False, "error": "style 必须是对象"}
+        sid = str(style.get("id") or "").strip()
+        name = style.get("name") if "name" in style else None
+        content = style.get("content")
+        if not sid:
+            entry, err = rs.create_style(self.ctx.cards_dir,
+                                         name or "", content or "")
+        else:
+            entry, err = rs.update_style(self.ctx.cards_dir, sid,
+                                         name=name, content=content)
+        if err or entry is None:
+            return {"ok": False, "error": err or "保存失败"}
+        self.ctx.reproject_and_push()
+        return {"ok": True, "style": entry}
+
+    @_safe
+    def reset_default_reply_style(self) -> dict:
+        """恢复内置默认风格的出厂正文。"""
+        from xiaoli_app import reply_style_store as rs
+        entry = rs.reset_default(self.ctx.cards_dir)
+        self.ctx.reproject_and_push()
+        return {"ok": True, "style": entry}
+
+    @_safe
+    def reply_style_usage(self, style_id: str) -> dict:
+        """引用某风格的角色卡清单（删除前改绑弹窗数据源）。"""
+        from xiaoli_app import reply_style_store as rs
+        return {"ok": True,
+                "cards": rs.style_usage(self.ctx.cards_dir, str(style_id or ""))}
+
+    @_safe
+    def delete_reply_style(self, style_id: str) -> dict:
+        """删除自定义风格。仍被角色卡引用 → 返回 in_use_by 清单（由前端弹
+        改绑界面处理，后端兜底不删）。"""
+        from xiaoli_app import reply_style_store as rs
+        sid = str(style_id or "").strip()
+        used = rs.style_usage(self.ctx.cards_dir, sid)
+        if used:
+            return {"ok": False, "in_use_by": used,
+                    "error": "该风格正被角色卡引用，请先改绑"}
+        ok, err = rs.delete_style(self.ctx.cards_dir, sid)
+        if not ok:
+            return {"ok": False, "error": err}
+        self.ctx.reproject_and_push()
+        return {"ok": True}
 
     # ---------- 模型 Provider ----------
 
