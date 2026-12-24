@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from wechat_bot import REPLY_MAX_TOKENS, WeChatBot
 from xiaoli_app.sticker_store import (StickerStore, _stem_desc,
-                                      parse_sticker_desc)
+                                      describe_sticker, parse_sticker_desc)
 
 
 def _make_lib(files=("生气1.png", "开心《哈哈》.gif", "猫猫.png")):
@@ -124,6 +124,21 @@ class TestParseStickerDesc(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(parse_sticker_desc(""), {"tags": [], "desc": ""})
 
+    def test_truncated_json_raises(self):
+        # 思考模型输出被 max_tokens 截断的半截 JSON：判失败，不能当 desc 存
+        with self.assertRaises(ValueError):
+            parse_sticker_desc('{"tags": ["撒娇","委屈","哭哭","想要","二次元"], "d')
+
+    def test_json_with_fence_and_surrounding_text(self):
+        raw = '好的：\n```json\n{"tags": ["开心"], "desc": "好耶"}\n```'
+        d = parse_sticker_desc(raw)
+        self.assertEqual(d, {"tags": ["开心"], "desc": "好耶"})
+
+    def test_braces_inside_string(self):
+        d = parse_sticker_desc('{"tags": ["测试"], "desc": "用 {大括号} 举例"}')
+        self.assertEqual(d["desc"], "用 {大括号} 举例")
+        self.assertEqual(d["tags"], ["测试"])
+
 
 class TestStickerStore(unittest.TestCase):
     def test_seed_from_filenames_without_manifest(self):
@@ -185,9 +200,41 @@ class TestStickerStore(unittest.TestCase):
 
         ok, total = st.reindex(describe)
         self.assertEqual((ok, total), (1, 2))
+        self.assertEqual(st.last_retag_failed, ["b.png"])
         by_file = {e["file"]: e for e in st.entries()}
         self.assertEqual(by_file["a.png"]["tags"], ["测试"])
         self.assertEqual(by_file["b.png"]["desc"], "b")  # 失败回退文件名播种
+
+    def test_reindex_failure_preserves_old_entry(self):
+        d = _make_lib(("a.png", "b.png"))
+        st = StickerStore(d)
+        st._save([
+            {"file": "a.png", "desc": "旧描述A", "tags": ["旧A"]},
+            {"file": "b.png", "desc": "旧描述B", "tags": ["旧B"]},
+        ])
+
+        def describe(path):
+            if os.path.basename(path) == "b.png":
+                raise ValueError("打标失败: 输出为空")
+            return {"tags": ["新A"], "desc": "新描述A"}
+
+        ok, total = st.reindex(describe)
+        self.assertEqual((ok, total), (1, 2))
+        by_file = {e["file"]: e for e in st.entries()}
+        self.assertEqual(by_file["a.png"]["desc"], "新描述A")
+        self.assertEqual(by_file["b.png"]["desc"], "旧描述B")  # 失败不覆盖旧数据
+        self.assertEqual(by_file["b.png"]["tags"], ["旧B"])
+
+    def test_reindex_rejects_incomplete_describe(self):
+        d = _make_lib(("a.png",))
+        st = StickerStore(d)
+
+        def describe(path):
+            return {"tags": [], "desc": ""}
+
+        ok, total = st.reindex(describe)
+        self.assertEqual((ok, total), (0, 1))
+        self.assertEqual(st.last_retag_failed, ["a.png"])
 
     def test_set_entry_manual_edit(self):
         d = _make_lib()
@@ -214,6 +261,55 @@ class TestStickerStore(unittest.TestCase):
         text = catalog_text(["a.png｜生气"])
         self.assertTrue(text.startswith("你可以发送表情包"))
         self.assertIn("a.png｜生气", text)
+
+
+class TestDescribeSticker(unittest.TestCase):
+    def _img(self, name="a.jpg"):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, name)
+        with open(p, "wb") as fh:
+            fh.write(b"\xff\xd8\xff\xe0fakejpg")
+        return p
+
+    def test_payload_budget_and_mime(self):
+        seen = {}
+
+        def post(url, headers, payload, timeout, label="api", meta=None):
+            seen["payload"] = payload
+            return {"choices": [{"message": {
+                "content": '{"tags": ["开心"], "desc": "好耶"}'}}]}
+
+        d = describe_sticker(post, "https://x", "k", "m", self._img())
+        self.assertEqual(d, {"tags": ["开心"], "desc": "好耶"})
+        self.assertGreaterEqual(seen["payload"]["max_tokens"], 1000)
+        url = seen["payload"]["messages"][1]["content"][1]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+
+    def test_retry_on_empty_content_then_succeed(self):
+        calls = []
+
+        def post(url, headers, payload, timeout, label="api", meta=None):
+            calls.append(1)
+            if len(calls) == 1:
+                return {"choices": [{"message": {"content": ""}}]}
+            return {"choices": [{"message": {
+                "content": '{"tags": ["开心"], "desc": "好耶"}'}}]}
+
+        d = describe_sticker(post, "https://x", "k", "m", self._img("a.png"))
+        self.assertEqual(d["desc"], "好耶")
+        self.assertEqual(len(calls), 2)
+
+    def test_truncated_json_retries_then_raises(self):
+        calls = []
+
+        def post(url, headers, payload, timeout, label="api", meta=None):
+            calls.append(1)
+            return {"choices": [{"message": {
+                "content": '{"tags": ["撒娇"], "d'}}]}
+
+        with self.assertRaises(ValueError):
+            describe_sticker(post, "https://x", "k", "m", self._img("a.png"))
+        self.assertEqual(len(calls), 2)  # 初次 + 重试一次
 
 
 class TestToolDeclaration(_LibBotTest):

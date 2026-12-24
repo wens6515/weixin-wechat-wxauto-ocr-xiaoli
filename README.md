@@ -4,7 +4,7 @@
   <p><b>微信 AI 机器人 · 视觉版</b></p>
   <p><sub>不碰 UIA / CDP / 本地数据库，靠截图 + OCR 走微信 PC 4.x</sub></p>
   <p>
-    <img src="https://img.shields.io/badge/version-3.5.4-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
+    <img src="https://img.shields.io/badge/version-3.5.5-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
     <img src="https://img.shields.io/badge/WeChat_PC-4.x-35C48D?style=flat-square&amp;labelColor=0B2540" alt="WeChat PC 4.x">
     <img src="https://img.shields.io/badge/Windows-10+-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=windows&amp;logoColor=white" alt="Windows 10+">
     <img src="https://img.shields.io/badge/Python-3.12-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=python&amp;logoColor=white" alt="Python 3.12">
@@ -19,9 +19,7 @@
 <!-- 跨缩放适配自 v3.4.0 起落地；本提示随版本维护 -->
 
 > [!WARNING]
-> **v3.5.4 是「回复风格纪律库 · 扩展工具 · DeepSeek 服务端联网」版本**：角色卡可绑定回复风格纪律（默认 / 自定义 / 不注入，可新建、改名改正文、恢复默认正文，删除被引用的风格时逐卡改绑）；新增扩展工具框架（`ext_tools/` JSON 清单 → `ext_*` 工具，HTTP 或本地 Python 脚本，DPAPI 密钥管理，设置页管理/测试，按聊天覆盖）；联网搜索新增「搜索来源：仅本地三源（默认）/ 自动（DeepSeek 官方服务端联网）」；新增关系状态层、全局安静时段、对话里查询/取消任务；修复上一阶段遗留的 B1–B10 缺陷。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.3。
->
-> 新功能默认关或保持原行为：搜索来源默认「仅本地三源」，扩展工具 / 关系状态层 / 全局安静时段默认关闭。自动联网仅在官方 `api.deepseek.com` + `deepseek-flash` 系模型上生效，服务端搜索模式下 `temperature`/`top_p` 被服务端忽略（角色卡温度在这条链路不生效），搜索本身不计费但结果按 token 计入上下文。扩展工具的脚本型工具需要本机有 Python；HTTP 型不依赖。
+> **v3.5.5 是「表情包打标修复」版本**：修复表情包 AI 打标在部分模型下输出为空或被截断，导致部分表情包没有标签、描述显示为截断内容的问题（提高打标输出预算、异常自动重试、严格校验输出，失败时保留原有描述与标签）；同时修复了一些已知问题。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.4。
 
 > [!WARNING]
 > **自 v3.4.0 起，小漓适配各种 DPI 与显示缩放**——不再要求固定的分辨率与缩放比例（此前版本要求 2560×1600 + 175%）。
@@ -50,7 +48,9 @@
 
 小漓是一个运行在 Windows 上的微信 AI 机器人桌面应用：自动回复微信消息（聊天/提问）、识别图片与文件、发送语音，并把复杂任务投递给 AI 代理（天枢 CLI）处理，处理完成后自动把成果文件回传微信。
 
-> **v3.5.4「回复风格纪律库 · 扩展工具 · DeepSeek 服务端联网」** · **回复风格纪律库**：角色卡绑定默认/自定义/不注入，可新建、改名改正文、恢复默认正文，删除被引用的风格先逐卡改绑 · **扩展工具**：`ext_tools/` JSON 清单自动声明 `ext_*` 工具，HTTP + 本地脚本、超时/输出上限、DPAPI 密钥管理、设置页管理/测试、按聊天覆盖 · **DeepSeek 服务端联网**：搜索来源 local/auto，auto 命中官方端点 + deepseek-flash 系时只声明 `deepseek_web_search`/`deepseek_read_url`，400 回落本地一次，修复历史开头 assistant 导致的消息顺序 400 · **关系状态层**：陌生→认识→熟悉→老友，随真实聊天演化，只注尾区 · **全局安静时段**：到点不点不读零调用，过期追尾/主动不补发 · **任务桥**：对话里查询/取消任务 · 修复 B1–B10
+> **v3.5.5「表情包打标修复」** · **表情包打标**：修复 AI 打标输出为空/截断导致的标签缺失与描述异常，异常自动重试，严格校验输出，失败不覆盖已有描述 · **其它**：修复了一些已知问题
+>
+> **v3.5.4「回复风格纪律库 · 扩展工具 · DeepSeek 服务端联网」** · 回复风格纪律库 / 扩展工具 / DeepSeek 服务端联网 / 关系状态层 / 全局安静时段 / 任务桥查询取消 / 修复 B1–B10
 >
 > **v3.5.3「会话定位修复 · 设置页分组 · 工具化回复 · 状态层」** · **会话定位**：列表区只认每行标题（预览行/标签行不再当会话名），匹配分 exact/truncated/extended 三档、多候选 fail-closed；点击后标题复验，不符不认切换 · **设置页**：左侧 5 组目录 + 搜索 + 组内两列，记住上次分组，深链自动切组 · **工具化回复**（默认兼容、可切严格）：文字/语音/表情/图片/文件只能经对应工具发出，模型只输出文字时纠正重试一次 · **状态层**：注入改为「状态→本轮行为」指令、移到真正末位、状态不变只注短标记、精力本地衰减；状态页改版 · **群聊**：`@` 必回在严格模式下同样必须走工具
 
@@ -71,9 +71,9 @@
 
 ## 下载安装（桌面版）
 
-**v3.5.4 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
+**v3.5.5 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
 
-👉 [点击下载 `xiaoli-setup-v3.5.4.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.4/xiaoli-setup-v3.5.4.exe)
+👉 [点击下载 `xiaoli-setup-v3.5.5.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.5/xiaoli-setup-v3.5.5.exe)
 
 > 想下载旧版本？前往 [Releases 页面](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases) 查看 v2.1.0 / v2.0.0 / v1.x 等所有历史版本与更新记录。
 
@@ -301,6 +301,7 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 
 ## 更新记录
 
+- [v3.5.5 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.5.md)（表情包打标修复、已知问题修复）
 - [v3.5.4 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.4.md)（回复风格纪律库/扩展工具框架/DeepSeek 服务端联网/关系状态层/全局安静时段/任务查询与取消/B1–B10 修复）
 - [v3.5.3 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.3.md)（会话定位修复/设置页分组/工具化回复/状态层改写与状态页/打包保留运行时数据）
 - [v3.5.2 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.2.md)（五步首启/使用文档/诊断包脱敏/画图 Key 加密/日志刷屏修复/更新代理/预设服务商补全）

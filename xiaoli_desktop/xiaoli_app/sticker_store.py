@@ -24,9 +24,19 @@ logger = logging.getLogger("xiaoli")
 
 STICKER_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
+# 视觉打标调用参数：思考模型的思考过程也计入 max_tokens——预算给小了会
+# 出现 content 为空或 JSON 被截断（打标丢失/半截 JSON 写进描述）。
+_DESCRIBE_MAX_TOKENS = 1200
+_DESCRIBE_RETRIES = 1   # 输出为空/不完整时重试次数
+_MIME_BY_EXT = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp",
+}
+
 # 视觉打标提示词（describe_sticker 用；输出 JSON 单对象）
 DESCRIBE_PROMPT = (
-    "你在给微信表情包建索引。看图输出一个 JSON 对象，不要输出任何其他文字：\n"
+    "你在给微信表情包建索引。直接输出一个 JSON 对象本身，不要输出代码块标记、"
+    "解释或任何其他文字，JSON 必须完整闭合：\n"
     '{"tags": ["情绪或场景标签，2-5 个，如 生气/委屈/猫咪/干饭"], '
     '"desc": "一句话描述这张图适合在什么时候发"}'
 )
@@ -70,31 +80,76 @@ def _stem_desc(fname):
     return stem or os.path.splitext(fname)[0]
 
 
+def _extract_json_object(text):
+    """从模型输出中提取首个括号配平的 JSON 对象；找不到完整对象返回 None。"""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+    return None
+
+
 def parse_sticker_desc(raw):
-    """解析打标模型输出。JSON 解析失败时把整段文本截断当 desc（tags 空）——
-    打标是增强不是闸门，绝不因输出不规范丢弃结果。"""
+    """解析打标模型输出。
+
+    输出含 JSON 结构时必须能解析出完整对象——截断/残缺 JSON 抛 ValueError
+    （由调用方重试或记为失败），绝不把半截 JSON 当作 desc 写进 manifest；
+    完全不含 JSON 的纯文本输出按描述兜底（tags 空）。
+    """
     if not raw:
         return {"tags": [], "desc": ""}
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw).strip(), flags=re.S)
-    m = re.search(r"\{.*\}", text, flags=re.S)
-    if m:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw).strip(),
+                  flags=re.S).strip()
+    if "{" in text or "}" in text:
+        obj_text = _extract_json_object(text)
+        if obj_text is None:
+            raise ValueError("打标输出 JSON 不完整")
         try:
-            data = json.loads(m.group(0))
-            if isinstance(data, dict):
-                tags = [str(t).strip() for t in (data.get("tags") or [])
-                        if str(t).strip()]
-                desc = str(data.get("desc") or "").strip()
-                return {"tags": tags[:5], "desc": desc}
-        except ValueError:
-            pass
+            data = json.loads(obj_text)
+        except ValueError as e:
+            raise ValueError(f"打标输出 JSON 解析失败: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError("打标输出不是 JSON 对象")
+        tags = [str(t).strip() for t in (data.get("tags") or [])
+                if str(t).strip()]
+        desc = str(data.get("desc") or "").strip()
+        return {"tags": tags[:5], "desc": desc}
     return {"tags": [], "desc": text[:40]}
 
 
-def describe_sticker(post_fn, base_url, api_key, model, image_path):
+def describe_sticker(post_fn, base_url, api_key, model, image_path,
+                     retries=_DESCRIBE_RETRIES):
     """视觉打标一次调用（post_fn = LlmClient.post / bot._post_chat_completions
-    同签名）。失败抛异常由调用方决定（懒补时吞掉、手动打标时上报）。"""
+    同签名）。
+
+    思考模型的思考 token 也计入 max_tokens：预算给小了会内容为空/JSON 截断，
+    所以给足 _DESCRIBE_MAX_TOKENS，并在输出为空/不完整时重试。最终失败抛
+    异常由调用方决定（懒补时吞掉、手动打标时上报）。
+    """
+    ext = os.path.splitext(image_path)[1].lower()
+    mime = _MIME_BY_EXT.get(ext, "image/png")
     with open(image_path, "rb") as f:
-        url = "data:image/png;base64," + base64.b64encode(f.read()).decode()
+        url = f"data:{mime};base64," + base64.b64encode(f.read()).decode()
     headers = {"Authorization": f"Bearer {api_key}",
                "Content-Type": "application/json"}
     messages = [
@@ -105,13 +160,30 @@ def describe_sticker(post_fn, base_url, api_key, model, image_path):
         ]},
     ]
     payload = {"model": model, "messages": messages,
-               "max_tokens": 200, "temperature": 0.2}
-    data = post_fn(base_url, headers, payload, 60, label="vision",
-                   meta={"kind": "vision", "model": model,
-                         "messages": messages})
-    raw = (data.get("choices") or [{}])[0].get("message", {}) \
-        .get("content", "")
-    return parse_sticker_desc(raw)
+               "max_tokens": _DESCRIBE_MAX_TOKENS, "temperature": 0.2}
+    last_err = None
+    for attempt in range(max(1, int(retries) + 1)):
+        data = post_fn(base_url, headers, payload, 60, label="vision",
+                       meta={"kind": "vision", "model": model,
+                             "messages": messages})
+        raw = (data.get("choices") or [{}])[0].get("message", {}) \
+            .get("content", "")
+        try:
+            d = parse_sticker_desc(raw)
+        except ValueError as e:
+            last_err = str(e)
+            logger.warning(f"[表情包] 打标输出无效（"
+                           f"{os.path.basename(image_path)}，"
+                           f"第 {attempt + 1} 次）: {e}")
+            continue
+        if not d.get("desc") or not d.get("tags"):
+            last_err = "打标结果缺少描述或标签"
+            logger.warning(f"[表情包] 打标结果为空/缺字段（"
+                           f"{os.path.basename(image_path)}，"
+                           f"第 {attempt + 1} 次）")
+            continue
+        return d
+    raise ValueError(f"打标失败: {last_err or '输出为空'}")
 
 
 class StickerStore:
@@ -121,6 +193,7 @@ class StickerStore:
     def __init__(self, stickers_dir):
         self.dir = stickers_dir
         self.manifest_path = os.path.join(stickers_dir, "manifest.json")
+        self.last_retag_failed = []   # 最近一次 reindex 失败的文件名
 
     # ---------- 基础读写 ----------
 
@@ -227,27 +300,49 @@ class StickerStore:
 
     def reindex(self, describe_fn, progress_cb=None):
         """全库视觉打标（设置页「AI 优化标签」按钮）：逐文件调 describe_fn
-        （path → {tags, desc}）写回 manifest。单文件失败跳过不中断；
-        progress_cb(done, total) 供前端进度。返回 (成功数, 总数)。"""
+        （path → {tags, desc}）写回 manifest。
+
+        单文件失败不中断：保留该文件原有的 manifest 条目（没有则回退文件名
+        播种），不把失败/残缺输出写进 manifest；失败名单记在
+        self.last_retag_failed。progress_cb(done, total) 供前端进度。
+        返回 (成功数, 总数)。"""
         files = self.list_files()
+        prev = {}
+        for it in (self._load().get("items") or []):
+            if isinstance(it, dict) and str(it.get("file") or "").strip():
+                fname = str(it["file"])
+                prev[fname] = {
+                    "file": fname,
+                    "desc": str(it.get("desc") or "").strip(),
+                    "tags": [str(t).strip() for t in (it.get("tags") or [])
+                             if str(t).strip()],
+                }
         items = []
         ok = 0
+        failed = []
         for i, f in enumerate(files, 1):
             try:
                 d = describe_fn(os.path.join(self.dir, f))
-                it = {"file": f,
-                      "desc": str(d.get("desc") or "").strip() or _stem_desc(f),
-                      "tags": [str(t).strip() for t in (d.get("tags") or [])
-                               if str(t).strip()][:5]}
+                if not isinstance(d, dict):
+                    raise ValueError("打标返回格式错误")
+                desc = str(d.get("desc") or "").strip()
+                tags = [str(t).strip() for t in (d.get("tags") or [])
+                        if str(t).strip()][:5]
+                if not desc or not tags:
+                    raise ValueError("打标结果缺少描述或标签")
+                it = {"file": f, "desc": desc, "tags": tags}
                 ok += 1
             except Exception as e:
                 logger.warning(f"[表情包] {f} 打标失败跳过: {e}")
-                it = {"file": f, "desc": _stem_desc(f), "tags": []}
+                failed.append(f)
+                it = prev.get(f) or {"file": f, "desc": _stem_desc(f),
+                                     "tags": []}
             items.append(it)
             if progress_cb is not None:
                 try:
                     progress_cb(i, len(files))
                 except Exception:
                     pass
-        self._save(items)
+        self._save(sorted(items, key=lambda x: str(x.get("file"))))
+        self.last_retag_failed = failed
         return ok, len(files)

@@ -1,9 +1,12 @@
+import os
 import unittest
 import importlib.util
 
-# 加载被测模块（不依赖包路径）
+# 加载被测模块（不依赖包路径；相对本测试文件定位源码目录）
 spec = importlib.util.spec_from_file_location(
-    "wechat_bot", r"D:\AI\小漓\xiaoli_desktop\wechat_bot.py")
+    "wechat_bot",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 "wechat_bot.py"))
 wb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wb)
 WeChatBot = wb.WeChatBot

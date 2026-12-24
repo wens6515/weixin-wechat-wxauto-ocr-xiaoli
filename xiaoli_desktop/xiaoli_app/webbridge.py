@@ -1875,10 +1875,16 @@ class BridgeApi:
                     describe, progress_cb=lambda done, t:
                     self.push("sticker_retag",
                               {"ok": True, "done": done, "total": t}))
+                failed = list(getattr(store, "last_retag_failed", []) or [])
+                msg = f"打标完成：成功 {ok}/{total}"
+                if failed:
+                    names = "、".join(failed[:5]) + (
+                        f" 等 {len(failed)} 张" if len(failed) > 5 else "")
+                    msg += f"，失败 {len(failed)} 张（{names}），可重试"
                 self.push("sticker_retag",
                           {"ok": True, "done": total, "total": total,
-                           "indexed": ok,
-                           "message": f"打标完成：{ok}/{total}"})
+                           "indexed": ok, "failed": failed,
+                           "message": msg})
             except Exception as e:
                 self.push("sticker_retag",
                           {"ok": False, "message": f"{type(e).__name__}: {e}"})
