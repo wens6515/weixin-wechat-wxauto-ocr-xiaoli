@@ -938,6 +938,18 @@
           </div>
         </div>
 
+        <!-- 消息发送方式 -->
+        <div class="glass sec-card" id="sec-sendmode" data-group="auto">
+          <div class="card-title"><svg class="ic"><use href="#i-wechat"/></svg>消息发送方式</div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>后台发送 / 剪贴板粘贴</b><small>后台发送（默认）：文字用窗口消息输入，图片/表情包/文件用剪贴板定向粘贴；全程不抢微信前台，剪贴板用完自动恢复原内容。剪贴板粘贴（旧方案）：发送前先把微信置前，再复制到剪贴板粘贴（与旧版本一致，发送期间剪贴板会被占用）。若后台方案遇到发送失败，可切回旧方案。</small></div>
+            <div class="seg" id="sendModeSeg">
+              <button data-v="background" class="active">后台发送</button>
+              <button data-v="clipboard">剪贴板粘贴</button>
+            </div>
+          </div>
+        </div>
+
         <!-- 回复节奏 -->
         <div class="glass sec-card" id="sec-pace" data-group="chat">
           <div class="card-title"><svg class="ic"><use href="#i-clock"/></svg>回复节奏</div>

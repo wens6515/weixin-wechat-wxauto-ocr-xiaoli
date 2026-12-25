@@ -42,7 +42,7 @@ TASK_DEFAULTS = {
     "tianshu_window_title": "",            # 空 = 启动时交互选择
     "tianshu_trigger_command": "开始处理",
     "tianshu_poll_interval": 5,
-    "file_send_method": "clipboard",   # 成果文件发送方式（UI 保存；业务恒走剪贴板，wxauto 后端已移除）
+    "file_send_method": "clipboard",   # 兼容旧配置键（UI 保存；实际发送按 send_mode 走后台/旧剪贴板）
     "listen_hold_seconds": 2,   # 任务完成后延迟恢复消息监听的秒数（缓冲文件发送，防止切窗打断）
 }
 
@@ -159,8 +159,9 @@ from xiaoli_app.task_bridge import (
     classify_task_with_llm,
     clipboard_set_text, dispatch_task, find_window_by_title, generate_task_id,
     has_active_tasks, list_windows, poll_outbox, read_clipboard_files,
-    release_single_instance, resolve_result_file, scan_task_status,
-    send_trigger_to_window, set_clipboard_files, should_resume_listen,
+    release_single_instance, resolve_result_file, restore_clipboard,
+    scan_task_status, send_trigger_to_window, set_clipboard_files,
+    should_resume_listen, snapshot_clipboard,
     _parse_classify_json,
 )
 from xiaoli_app.bot_daemons import (
@@ -602,11 +603,86 @@ class AgentBot(WeChatBot):
             logger.error(f"[天枢] 唤起异常: {e}，任务已投递")
         return True
 
-    def _send_file_clipboard(self, fpath, chat):
-        """剪贴板 CF_HDROP + Ctrl+V 发送文件（SendFiles UI 自动化失效时的替代方案）。
+    def _send_file(self, fpath, chat):
+        """文件发送入口：按 send_mode 分派——background（默认，后台剪贴板
+        定向粘贴）/ clipboard（旧方案，置前微信 + 剪贴板 CF_HDROP 粘贴）。"""
+        if getattr(self, "send_mode", "background") == "clipboard":
+            return self._send_file_clipboard(fpath, chat)
+        return self._send_file_background(fpath, chat)
 
-        置前微信走 visual 后端 _foreground（Win32 SetForegroundWindow，不依赖
-        UIA 窗口类名，微信 4.x 下可靠）；无 _foreground 能力时兜底不阻塞发送。
+    def _send_media_clipboard_background(self, fpath):
+        """后台媒体发送（新方案）：输入框聚焦 → 剪贴板放文件 → 定向 Ctrl+V
+        （keybd_event 短暂按 Ctrl + PostMessage V，不置前微信）→ 等预览 →
+        后台回车；结束恢复原剪贴板（快照成功时）。
+
+        图片 / 表情包 / 文件共用同一链路（微信对 CF_HDROP 粘贴按图片/文件
+        发出）。返回是否执行成功（任一步失败返回 False，fail-closed）。
+        """
+        from wx_backend import win_input
+        snapshot = None
+        try:
+            if not fpath or not os.path.isfile(fpath):
+                logger.warning(f"[发送] 文件不存在: {fpath}")
+                return False
+            rect_fn = getattr(self.wx, "_input_box_rect", None)
+            box = rect_fn() if rect_fn is not None else None
+            if not box:
+                logger.warning("[发送] 无法定位输入框，放弃发送")
+                return False
+            hwnd = getattr(self.wx, "_hwnd", None)
+            if not hwnd:
+                logger.warning("[发送] 无微信窗口句柄，放弃发送")
+                return False
+            snapshot = snapshot_clipboard()
+            cx = box[0] + box[2] // 2
+            cy = box[1] + box[3] // 2
+            click = getattr(self.wx, "_click", None)
+            if callable(click):
+                click(cx, cy)
+            else:
+                win_input.click_wechat(hwnd, cx, cy)
+            time.sleep(0.25)  # 等输入框内部聚焦
+            if not set_clipboard_files([fpath]):
+                logger.error(f"[发送] 剪贴板设置文件失败: {fpath}")
+                return False
+            time.sleep(0.15)
+            if not win_input.post_paste(hwnd):
+                logger.warning("[发送] 后台粘贴按键投递失败")
+                return False
+            time.sleep(0.6)  # 等微信把文件/图片放进待发送区
+            if not win_input.post_enter(hwnd):
+                logger.warning("[发送] 后台回车投递失败")
+                return False
+            time.sleep(0.2)
+            return True
+        except Exception as e:
+            logger.error(f"[发送] 后台媒体发送异常: {e}")
+            return False
+        finally:
+            if snapshot is not None:
+                try:
+                    restore_clipboard(snapshot)
+                except Exception:
+                    pass
+
+    def _send_file_background(self, fpath, chat):
+        """后台发送文件（新方案）：先确认/切换并复验目标会话（后台标题
+        读取与 PostMessage 切会话），再走后台剪贴板定向粘贴链路。"""
+        if chat:
+            # 发送只会落在当前窗口，切会话后必须复验标题，切失败就发错人。
+            if not self._ensure_chat_active(chat):
+                logger.error(f"[回传] 未能确认窗口在会话 {chat!r}，放弃发送文件")
+                return False
+            time.sleep(0.3)
+        sent = self._send_media_clipboard_background(fpath)
+        if sent:
+            logger.info(f"[回传] 后台剪贴板已发送文件: {os.path.basename(fpath)}")
+        return sent
+
+    def _send_file_clipboard(self, fpath, chat):
+        """旧方案：剪贴板 CF_HDROP + Ctrl+V 发送文件（置前微信）。
+
+        send_mode=clipboard 时使用；保持与旧版本一致的发送行为。
         """
         fg = getattr(self.wx, "_foreground", None)
         if fg is not None:
@@ -631,12 +707,27 @@ class AgentBot(WeChatBot):
         return True
 
     def _send_sticker_file(self, fpath):
-        """表情包图片粘贴发送（剪贴板 CF_HDROP + Ctrl+V + Enter，与文件回传
-        同一机制——微信对图片文件粘贴按图片消息发出，GIF 按动图）。
+        """表情包/图片发送入口：按 send_mode 分派（background=后台隐藏文件
+        对话框；clipboard=旧剪贴板粘贴）。"""
+        if getattr(self, "send_mode", "background") == "clipboard":
+            return self._send_sticker_file_clipboard(fpath)
+        return self._send_sticker_file_background(fpath)
 
-        处理消息期间窗口已停在目标会话（与 _send_text 同一假设），不切会话；
-        粘贴后留 0.6s 等微信把图放进待发送区再回车。返回是否执行成功
-        （fail-closed：剪贴板/输入框定位任一失败都 False，上层放弃不回退）。"""
+    def _send_sticker_file_background(self, fpath):
+        """表情包/图片后台发送（新方案）：后台剪贴板定向粘贴 + 回车。
+
+        处理消息期间窗口已停在目标会话（与 _send_text 同一假设），不切会话。
+        不置前微信；剪贴板用完按快照恢复。返回是否执行成功（fail-closed）。"""
+        sent = self._send_media_clipboard_background(fpath)
+        if sent:
+            logger.info(f"[表情包] 已后台发送: {os.path.basename(fpath)}")
+        return sent
+
+    def _send_sticker_file_clipboard(self, fpath):
+        """旧方案：表情包图片剪贴板粘贴发送（CF_HDROP + Ctrl+V + Enter）。
+
+        send_mode=clipboard 时使用；与旧版本行为一致（置前微信、占用剪贴板）。
+        """
         fg = getattr(self.wx, "_foreground", None)
         if fg is not None:
             fg()
@@ -691,12 +782,11 @@ class AgentBot(WeChatBot):
                     fpath = resolve_result_file(task_dir, os.path.join(self.tasks_dir, "sent"), fname)
                     if os.path.isfile(fpath):
                         sent = False
-                        # 剪贴板 CF_HDROP 唯一发送方式（wxauto SendFiles 在新版微信
-                        # 实测不可用；visual 后端未实现协议 send_file，无兜底分支）
+                        # 按 send_mode 分派：后台剪贴板定向粘贴 / 旧剪贴板粘贴（置前）
                         try:
-                            sent = self._send_file_clipboard(fpath, chat)
+                            sent = self._send_file(fpath, chat)
                         except Exception as e:
-                            logger.warning(f"[回传] 剪贴板发送异常: {e}")
+                            logger.warning(f"[回传] 文件发送异常: {e}")
                         if not sent:
                             logger.error(f"[回传] 文件发送失败，保留在任务目录: {fname}")
                 # 无论发送成败，任务结果都写入对话记忆（记忆记录的是任务产出，不是发送状态）
@@ -1315,7 +1405,7 @@ class AgentBot(WeChatBot):
 
     def _exec_send_image(self, chat_id, raw_args):
         """send_image 工具执行（call_vision_api 工具循环内）：画图端点生成
-        一张图 → 剪贴板粘贴发送。成功/失败一律返回回执文本——模型拿回执
+        一张图 → 按 send_mode 发送（默认后台剪贴板定向粘贴）。成功/失败一律返回回执文本——模型拿回执
         后自然续写（告知失败或接着说话），绝不抛异常、绝不把错误码发出去。
         临时文件发送后即删（dispatch/表情包同款生命周期）。"""
         from xiaoli_app.image_gen import ImageGenError, generate_image_file
@@ -1345,14 +1435,14 @@ class AgentBot(WeChatBot):
             logger.warning(f"[发图] {chat_id!r} 生成异常: {e}")
             return "图片没画出来（画图服务异常），先用文字回复吧"
         try:
-            # 与表情包同一纪律：粘贴只会落在当前窗口，先确认/切换目标会话。
+            # 与表情包同一纪律：发送只会落在当前窗口，先确认/切换目标会话。
             if not self._ensure_chat_active(chat_id):
                 logger.warning(f"[发图] 未能确认窗口在会话 {chat_id!r}，放弃发送")
                 return "没能确认当前会话，图片没有发送，先用文字说明吧"
             if self._send_sticker_file(path):
                 logger.info(f"[发图] 已发送给 {chat_id!r}: {prompt[:40]}")
                 return f"图片已发送（{prompt[:40]}）"
-            return "图生成好了但微信没接住粘贴，发送失败，先用文字说明吧"
+            return "图生成好了但微信没接住发送，发送失败，先用文字说明吧"
         finally:
             try:
                 os.unlink(path)
@@ -1362,7 +1452,7 @@ class AgentBot(WeChatBot):
     def _exec_send_file(self, chat_id, raw_args):
         """send_file 工具执行（call_vision_api 工具循环内）：发任务工作目录
         内的文件。resolve_under_root 把守路径边界（模型只给相对名，越界/
-        绝对路径/不存在一律回执拒绝），发送复用任务回传的剪贴板链路。"""
+        绝对路径/不存在一律回执拒绝），发送复用任务回传的发送链路（按 send_mode）。"""
         try:
             args = json.loads(raw_args or "{}")
         except (ValueError, TypeError):
@@ -1376,10 +1466,10 @@ class AgentBot(WeChatBot):
         if path is None:
             return (f"发不了「{name[:40]}」——send_file 只能发任务工作目录"
                     f"（{self.tasks_dir}）里的文件，先核对文件名")
-        if self._send_file_clipboard(path, chat_id):
+        if self._send_file(path, chat_id):
             logger.info(f"[发文件] 已发送给 {chat_id!r}: {name[:60]}")
             return f"文件已发送：{os.path.basename(path)}"
-        return "文件发送失败（微信没接住粘贴），先用文字说明吧"
+        return "文件发送失败（微信没接住发送），先用文字说明吧"
 
     # ---------- 任务桥聊天内查询/取消（3.6.0） ----------
 

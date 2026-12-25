@@ -180,7 +180,7 @@ class TestExecSendFile(unittest.TestCase):
         from xiaoli_bot import AgentBot
         bot = AgentBot.__new__(AgentBot)
         bot.tasks_dir = tempfile.mkdtemp()
-        bot._send_file_clipboard = mock.Mock(return_value=True)
+        bot._send_file = mock.Mock(return_value=True)
         return bot
 
     def test_success(self):
@@ -189,20 +189,20 @@ class TestExecSendFile(unittest.TestCase):
             f.write(b"x")
         r = bot._exec_send_file("联系人丁", json.dumps({"file": "成果.docx"}))
         self.assertIn("已发送", r)
-        bot._send_file_clipboard.assert_called_once()
+        bot._send_file.assert_called_once()
 
     def test_outside_root_rejected(self):
         bot = self._bot()
         r = bot._exec_send_file("联系人丁",
                                 json.dumps({"file": "../memory.json"}))
         self.assertIn("发不了", r)
-        bot._send_file_clipboard.assert_not_called()
+        bot._send_file.assert_not_called()
 
     def test_send_failure_receipt(self):
         bot = self._bot()
         with open(os.path.join(bot.tasks_dir, "a.txt"), "wb") as f:
             f.write(b"x")
-        bot._send_file_clipboard.return_value = False
+        bot._send_file.return_value = False
         r = bot._exec_send_file("联系人丁", json.dumps({"file": "a.txt"}))
         self.assertIn("失败", r)
 

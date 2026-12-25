@@ -836,6 +836,7 @@ class TestImageCaptureBranches(unittest.TestCase):
         bot.wx._click.assert_called_once_with(160, 260)  # 媒体矩形中心
         fw.assert_called_with("图片和视频")
         copy.assert_called_once()
+        bot.wx._foreground.assert_called()          # 媒体捕获保持强制置前
         pg.hotkey.assert_not_called()               # Ctrl+C 在 copy helper 内
         pg.press.assert_called_once_with("esc")     # 查看器确认存在才按
         crop.assert_not_called()

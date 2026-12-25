@@ -235,6 +235,10 @@ AI_DEFAULTS = {
     # 微信被最小化时的处理：True（默认）= 让权——不自动拉起窗口，暂停监听等
     # 用户手动恢复后自动继续；False = 旧行为（哨兵自动恢复窗口）。
     "wechat_minimize_yield": True,
+    # 消息发送方式：background（默认，新方案）= 后台窗口消息 / 隐藏文件
+    # 对话框，不置前微信、不碰剪贴板；clipboard（旧方案）= 置前微信 +
+    # 剪贴板粘贴（文本/图片/表情包/文件同旧行为）。设置页可切换。
+    "send_mode": "background",
     # 微信窗口尺寸/画面标定两项用户设置已撤回：程序既不移动也不调整微信
     # 窗口，三区域恒用内置标定常量（见 wx_backend.visual_regions）。旧配置
     # 里的 wechat_window_size / wechat_window_rect 在加载时静默丢弃。

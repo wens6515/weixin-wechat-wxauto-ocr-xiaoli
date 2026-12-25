@@ -511,6 +511,9 @@ class VisualBackend:
         self.wechat_minimize_yield = False
         self._yield_reason = None
         self._activity_path = None
+        # 消息发送方式：background（默认：文字 WM_CHAR；媒体后台剪贴板定向
+        # 粘贴，不置前、粘贴后恢复剪贴板）/ clipboard（旧方案：置前微信 + 剪贴板粘贴）
+        self.send_mode = "background"
         self._session_coords: dict[str, tuple[int, int]] = {}  # 会话名 → 屏幕中心点
         self._current_chat: str | None = None  # 当前选中的会话（微信 toggle 行为：已选中再点会取消）
         self._current_title: str | None = None  # 当前会话标题（read_title 权威名称）
@@ -729,13 +732,17 @@ class VisualBackend:
         return True
 
     def _foreground(self) -> bool:
-        """把微信窗口强制置前。截图（PrintWindow）与点击/键盘输入都依赖
-        微信在前台——实测微信被其他窗口（如天枢界面）完全遮挡时，
-        PrintWindow 返回黑图，OCR 读不到消息。因此所有截图/操作前先置前。
+        """把微信窗口强制置前（仅语音发送、媒体捕获等显式需要前台的链路用）。
 
-        已在前台时快速返回（不 Alt 空击、不 sleep），避免每轮轮询都打断用户。
-        Windows 前台锁：非前台进程调用 SetForegroundWindow 会被静默拒绝，
-        先 Alt 空击解除锁定；窗口最小化先 SW_RESTORE 恢复。"""
+        常规消息读取/点击/文本与文件发送已改为后台窗口消息（PrintWindow
+        截图实测被全屏窗口遮挡仍可读，PostMessage 点击 / WM_CHAR 输入 /
+        后台定向粘贴均不置前）；这里保留给语音发送（SendInput 右 Alt +
+        虚拟声卡）、媒体捕获（查看器 Ctrl+C/ESC + 屏幕截图）以及调用方
+        显式传 foreground=True 的场景。
+
+        已在前台时快速返回（不 Alt 空击、不 sleep）。Windows 前台锁：
+        非前台进程调用 SetForegroundWindow 会被静默拒绝，先 Alt 空击解除
+        锁定；窗口最小化先 SW_RESTORE 恢复。"""
         if self._hwnd is None:
             return False
         try:
@@ -802,14 +809,13 @@ class VisualBackend:
         return True
 
     def _refresh(self, force: bool = False,
-                 foreground: bool = True) -> Image.Image | None:
+                 foreground: bool = False) -> Image.Image | None:
         """截图并做区域变化检测；无变化且非 force 时返回 None。
 
-        foreground=True（默认）：截图前先 _foreground 置前微信——微信被
-        完全遮挡时 PrintWindow 返回黑图，OCR 读不到消息。
-        foreground=False：后台静默截图（红圈轮询用）——每轮轮询都置前
-        会反复打断用户；用户实测后台像素检测红圈可靠，不置前也能截图。
-        点击/读取/发送前的截图仍置前（那是检测到新消息后的动作）。
+        默认后台静默截图（foreground=False）：PrintWindow 在微信被全屏
+        置顶窗口完全遮挡时真机实测仍可读，常规读取/点击/发送一律不置前，
+        不再打断用户。foreground=True 仅供语音发送、媒体捕获等显式需要
+        前台的链路使用，会先 _foreground 把微信窗口置前。
         """
         if self._hwnd is None:
             raise BackendUnavailableError("后端未连接")
@@ -848,9 +854,8 @@ class VisualBackend:
         '闲聊"集团(5)'（括号内人数）。返回标题原文；区域为空/失败返回 None。
         调用方用 parse_title 解析会话名与群聊标记。
 
-        foreground：默认 False 后台静默截图（只读轮询用）；微信被其他窗口
-        遮挡时 PrintWindow 黑图导致 OCR 空——处理新消息的路径（get_messages）
-        传 True 置前截图保证可靠。
+        foreground：默认 False 后台静默截图（PrintWindow 被遮挡实测仍可读）；
+        True 仅供语音等显式需要前台的链路使用（先置前微信再截图）。
         """
         shot = self._refresh(force=True, foreground=foreground)
         if shot is None:
@@ -1087,7 +1092,7 @@ class VisualBackend:
         选中条目。复验不过 = 点击落空 → 返回 False，调用方放弃该条目。
         """
         try:
-            self._foreground()  # 点击依赖前台，先置前微信窗口
+            # 后台定向点击（PostMessage 直达微信主窗口）：不置前、不抢焦点
             self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
             time.sleep(0.6)     # 等列表选中态与消息区刷新
         except Exception as e:
@@ -1109,7 +1114,7 @@ class VisualBackend:
         点击后当前会话切换，顶部标题区（x 居中、y 偏上）即会话名。
         """
         try:
-            self._foreground()  # 点击依赖前台，先置前微信窗口
+            # 后台定向点击（不置前）
             self._click(bcx + 45, bcy)
             time.sleep(0.6)
         except Exception as e:
@@ -1233,7 +1238,7 @@ class VisualBackend:
         `_current_chat = chat` 并返回 True，一旦定位误命中（真机：群聊
         预览行冒充会话名）就把状态写错——后续标题读不到的兜底分支会据此
         误判「已在目标会话」，反而跳过切换。标题读不到（遮挡/空）时保持
-        旧语义：信任本次点击并更新状态，落点交给调用方的置前标题复验。
+        旧语义：信任本次点击并更新状态，落点交给调用方的后台标题复验。
         复验用的这次标题 OCR 原本就存在（采样选中高亮色），零额外成本。
         """
         if not force:
@@ -1280,7 +1285,7 @@ class VisualBackend:
             logger.warning(f"[切换] 未找到会话 {chat!r} 的坐标")
             return False
         try:
-            self._foreground()  # 点击依赖前台，先置前微信窗口
+            # 后台定向点击（PostMessage）：不置前微信，不抢焦点
             logger.info(f"[切换] 点击会话 {chat!r} @({coord[0]},{coord[1]}) force={force} _current_chat={self._current_chat!r}")
             self._click(coord[0], coord[1])
             time.sleep(0.5)  # 等待消息区刷新
@@ -1288,7 +1293,7 @@ class VisualBackend:
             # 落空（真机：群聊预览行冒充会话名，点进了「某群聊」）。
             # 此时不认这次切换、不污染 _current_chat，返回 False 交调用方
             # fail-closed。标题读不到（遮挡/空）仍按旧语义信任本次点击——
-            # 置前标题复验在上层（_ensure_chat_active），那一步读不到同样不发。
+            # 后台标题复验在上层（_ensure_chat_active），那一步读不到同样不发。
             title = None
             try:
                 title = self.read_title(foreground=False)
@@ -1409,8 +1414,8 @@ class VisualBackend:
             # 先切换到目标会话（visual 通道必须点击切换，无法像 wxauto4 ChatWith 直达）
             self._switch_chat(chat)
             # 读当前会话标题：会话名权威来源 + 群聊判定（标题带括号人数）。
-            # 处理新消息的动作路径，置前截图保证微信不被遮挡时也能读到标题。
-            title = self.read_title(foreground=True)
+            # 后台截图（PrintWindow 被遮挡实测仍可读）——不置前微信。
+            title = self.read_title(foreground=False)
             if not title:
                 # 标题区空（toggle 取消选中或截图失败）→ force 重切恢复后再读
                 # 一次。名字比较退出切换判定——群名全半角/符号/emoji 的 OCR
@@ -1418,7 +1423,7 @@ class VisualBackend:
                 # toggle 取消选中（真机日志：群聊名字后多带（数字）反复点击）。
                 logger.warning(f"[读取] {chat!r} 标题={title!r}（空），force 重切")
                 self._switch_chat(chat, force=True)
-                title = self.read_title(foreground=True)
+                title = self.read_title(foreground=False)
             logger.debug(f"[读取] {chat!r} 标题={title!r}")
             if title:
                 name, is_group, _ = parse_title(title)
@@ -1669,7 +1674,17 @@ class VisualBackend:
     # ---- 协议：发送 ----
 
     def send_text(self, chat: str, text: str, hold_after_paste: float = 0.0) -> bool:
-        """定位输入框 → 点击聚焦 → 粘贴 → （可选停留）→ Enter。
+        """发送文本：按 send_mode 分派——background（默认，后台 WM_CHAR +
+        后台回车，不置前不碰剪贴板）/ clipboard（旧方案，置前微信 + 剪贴板
+        粘贴 + 回车）。"""
+        if getattr(self, "send_mode", "background") == "clipboard":
+            return self._send_text_clipboard(chat, text, hold_after_paste)
+        return self._send_text_background(chat, text, hold_after_paste)
+
+    def _send_text_clipboard(self, chat: str, text: str,
+                             hold_after_paste: float = 0.0) -> bool:
+        """旧方案：定位输入框 → 置前微信 → 点击聚焦 → 剪贴板粘贴 →（可选
+        停留）→ 回车。保留给 send_mode=clipboard 的用户（兼容旧行为）。
 
         hold_after_paste：粘贴完成后、回车发送前的停留秒数——多条分段发送
         时，该停留让对方端看到「对方正在输入…」（活人感，用户定案）；
@@ -1696,6 +1711,51 @@ class VisualBackend:
             if hold_after_paste and hold_after_paste > 0:
                 time.sleep(float(hold_after_paste))
             pyautogui.press("enter")
+            return True
+        except Exception as e:
+            logger.error(f"发送失败: {e}")
+            return False
+
+    def _send_text_background(self, chat: str, text: str,
+                              hold_after_paste: float = 0.0) -> bool:
+        """新方案（默认）：定位输入框 → 后台点击聚焦 → WM_CHAR 写入 →
+        （可选停留）→ 后台回车。全程不置前微信、不碰剪贴板：PostMessage
+        点击输入框只投递到微信主窗口；WM_CHAR 逐 UTF-16 码元写当前聚焦
+        输入框；回车走 WM_KEYDOWN/UP。真机实测微信后台甚至被全屏窗口遮挡
+        时均可用。
+
+        hold_after_paste：文本写入完成后、回车发送前的停留秒数——多条分段
+        发送时，该停留让对方端看到「对方正在输入…」（活人感，用户定案）；
+        0 = 写完立即回车（默认）。
+
+        非 BMP 字符（emoji 代理对）POST WM_CHAR 无法输入：微信会丢弃，这里
+        记录告警并跳过（回复风格本就禁 emoji；其余文字照常发出）。
+        """
+        try:
+            rect = self._input_box_rect()
+            if rect is None:
+                logger.error("无法定位输入框")
+                return False
+            cx = rect[0] + rect[2] // 2
+            cy = rect[1] + rect[3] // 2
+            # 后台定向点击输入框聚焦（PostMessage → 不抢前台）
+            self._click(cx, cy)
+            time.sleep(0.3)
+            text = "" if text is None else str(text)
+            skipped = win_input.has_non_bmp(text)
+            if skipped:
+                logger.warning(
+                    f"[发送] 文本含 {skipped} 个非 BMP 字符（emoji 等），"
+                    "WM_CHAR 无法输入，已跳过")
+            if not win_input.post_text(self._hwnd, text):
+                logger.error("发送失败: WM_CHAR 投递失败")
+                return False
+            time.sleep(0.2)
+            if hold_after_paste and hold_after_paste > 0:
+                time.sleep(float(hold_after_paste))
+            if not win_input.post_enter(self._hwnd):
+                logger.error("发送失败: 回车投递失败")
+                return False
             return True
         except Exception as e:
             logger.error(f"发送失败: {e}")
@@ -1790,7 +1850,7 @@ class VisualBackend:
                 return False
             cx = rect[0] + rect[2] // 2
             cy = rect[1] + rect[3] // 2
-            self._foreground()  # 点击依赖前台，先置前微信窗口
+            # 后台定向点击输入框（不置前）
             self._click(cx, cy)
             time.sleep(0.3)
             logger.info("[已读] 已点击输入框标记当前会话已读")
@@ -1925,13 +1985,14 @@ class VisualBackend:
         t, b, l, r = box
         return (msg_l + int(l), msg_t + int(t), msg_l + int(r), msg_t + int(b))
 
-    def analyze_window(self, chat: str, foreground: bool = True,
+    def analyze_window(self, chat: str, foreground: bool = False,
                        skip_bot: int = 0,
                        assume_switched: bool = False) -> dict:
         """切会话 + 截图 + 头像锚定的消息块分析，返回窗口内消息结构（不 OCR）。
 
         供上层先判断「窗口内是否只有文字」还是「有图片/文件卡片」，再决定
-        sleep 10s 防话没说完 / OCR 读文字。
+        sleep 10s 防话没说完 / OCR 读文字。foreground=True 仅显式需要前台的
+        调用方使用；默认 False 后台截图（不置前微信）。
 
         assume_switched：调用方在**同一次处理事件**里刚切过（红圈几何链路：
         `iter_unread_sessions` 已点击该行并用像素复验选中）→ 跳过首切，省
@@ -2062,8 +2123,8 @@ class VisualBackend:
         return (x0, y0, x1, y1)
 
     def send_file(self, chat: str, file_path: str) -> bool:
-        """发送文件：暂未实现（视觉定位文件按钮 + 文件对话框输入路径）。"""
-        logger.warning("visual 后端 send_file 暂未实现")
+        """协议占位：实际文件发送由上层任务回传/工具链路按 send_mode 处理。"""
+        logger.warning("visual 后端 send_file 占位方法不应被直接调用")
         return False
 
     # ---- 协议：关闭 ----

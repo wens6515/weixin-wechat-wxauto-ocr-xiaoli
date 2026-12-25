@@ -526,6 +526,11 @@ class WeChatBot(MediaCaptureMixin):
         # 微信最小化让权（默认开）：最小化不自动拉起窗口，暂停监听等用户恢复
         self.wechat_minimize_yield = bool(
             cfg.get("wechat_minimize_yield", True))
+        # 消息发送方式：background（默认新方案：文字窗口消息；图片/表情包/
+        # 文件剪贴板定向粘贴，不置前、粘贴后恢复剪贴板）/ clipboard（旧方案：
+        # 置前微信 + 剪贴板粘贴）
+        _sm = str(cfg.get("send_mode", "background") or "background").strip().lower()
+        self.send_mode = _sm if _sm in ("background", "clipboard") else "background"
         # 图片/文件发送（默认关）：开启时注入 send_image/send_file 工具。
         # 画图走用户自配的 OpenAI images 兼容端点（画图接口化，对齐语音的
         # 音源接口化——端点/模型为空 = 能力不齐，执行时回执告知）。
@@ -1074,9 +1079,9 @@ class WeChatBot(MediaCaptureMixin):
             self._switch_to_chat(chat)
         except Exception as e:
             logger.warning(f"[发送] 切换 {chat!r} 异常: {e}")
-        # 3) 复验：切完标题必须是目标，否则视为没切成功
+        # 3) 复验：切完标题必须是目标，否则视为没切成功（后台截图，不置前）
         try:
-            title = self.wx.read_title(foreground=True)
+            title = self.wx.read_title(foreground=False)
         except Exception as e:
             logger.warning(f"[发送] 读标题失败，无法验证落点: {e}")
             return False
@@ -1085,9 +1090,9 @@ class WeChatBot(MediaCaptureMixin):
         return self._chat_name_matches(parse_title(title)[0], chat)
 
     def _exec_send_sticker(self, chat_id, fname):
-        """send_sticker 工具执行：即时发送（窗口粘贴，实现在
+        """send_sticker 工具执行：即时发送（按 send_mode 后台发送，实现在
         AgentBot._send_sticker_file）。返回 (ok, tool 回执文本)。fail-closed：
-        未开启/无库/无此图/粘贴失败/会话未确认 → False——贴图是点缀，不回退文本。"""
+        未开启/无库/无此图/发送失败/会话未确认 → False——贴图是点缀，不回退文本。"""
         if str(getattr(self, "sticker_mode", "off") or "off") == "off":
             return False, "表情包功能未开启"
         store = self._sticker_store()
@@ -1102,7 +1107,7 @@ class WeChatBot(MediaCaptureMixin):
         if sender is None:
             return False, "当前运行模式不支持发送表情包"
         # 窗口不一定停在目标会话（主动发起的判定调用、异步工具调用）——
-        # 粘贴发送只会落在当前窗口，发送前必须确认/切换并复验标题。
+        # 发送只会落在当前窗口，发送前必须确认/切换并复验标题。
         if not self._ensure_chat_active(chat_id):
             logger.warning(f"[表情包] 未能确认窗口在会话 {chat_id!r}，放弃发送")
             return False, "没能确认当前会话，表情包没有发送"
@@ -1113,7 +1118,7 @@ class WeChatBot(MediaCaptureMixin):
             sent = False
         if not sent:
             logger.warning(f"[表情包] 发送未确认，放弃: {fname}")
-            return False, "这张没发出去（微信没接住粘贴），你直接文字回复吧"
+            return False, "这张没发出去（微信没接住发送），你直接文字回复吧"
         logger.info(f"[表情包] 已发送给 {chat_id!r}: {fname}")
         return True, f"表情包已发出：{fname}"
 
@@ -1273,6 +1278,8 @@ class WeChatBot(MediaCaptureMixin):
                 if hasattr(self.wx, "wechat_minimize_yield"):
                     self.wx.wechat_minimize_yield = bool(
                         getattr(self, "wechat_minimize_yield", True))
+                if hasattr(self.wx, "send_mode"):
+                    self.wx.send_mode = getattr(self, "send_mode", "background")
                 _ast = getattr(self, "_activity_store", None)
                 if _ast is not None:
                     try:

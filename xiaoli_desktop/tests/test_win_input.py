@@ -136,5 +136,80 @@ class TestVisualBackendClickSeam(unittest.TestCase):
         cw.assert_called_once_with(HWND, 30, 50)
 
 
+class TestBackgroundTextInput(unittest.TestCase):
+    def test_post_text_skips_non_bmp_and_posts_bmp_in_order(self):
+        fake = _FakeU32(post_ok=True)
+        u = fake.make()
+        with mock.patch.object(win_input, "_u32", u), \
+                mock.patch("time.sleep"):
+            self.assertTrue(win_input.post_text(HWND, "你好😀a"))
+        chars = [call[2] for call in fake.post_calls
+                 if call[1] == win_input.WM_CHAR]
+        self.assertEqual(chars, [ord("你"), ord("好"), ord("a")])
+        self.assertEqual(win_input.has_non_bmp("你好😀a"), 1)
+        self.assertEqual(win_input.has_non_bmp("普通颜文字(｡･ω･｡)"), 0)
+
+    def test_post_text_invalid_window_false(self):
+        fake = _FakeU32(is_window=False)
+        with mock.patch.object(win_input, "_u32", fake.make()), \
+                mock.patch("time.sleep"):
+            self.assertFalse(win_input.post_text(HWND, "hi"))
+        self.assertEqual(fake.post_calls, [])
+
+    def test_post_text_post_failure_false(self):
+        fake = _FakeU32(post_ok=False)
+        with mock.patch.object(win_input, "_u32", fake.make()), \
+                mock.patch("time.sleep"):
+            self.assertFalse(win_input.post_text(HWND, "a"))
+        self.assertEqual(len(fake.post_calls), 1)
+
+    def test_post_enter_posts_keydown_keyup(self):
+        fake = _FakeU32(post_ok=True)
+        with mock.patch.object(win_input, "_u32", fake.make()), \
+                mock.patch("time.sleep"):
+            self.assertTrue(win_input.post_enter(HWND))
+        self.assertEqual([(c[1], c[2]) for c in fake.post_calls],
+                         [(win_input.WM_KEYDOWN, win_input.VK_RETURN),
+                          (win_input.WM_KEYUP, win_input.VK_RETURN)])
+        self.assertTrue(fake.post_calls[0][3] & 0xFFFF)
+        self.assertTrue(fake.post_calls[1][3] & 0xC0000000)
+
+
+class TestBackgroundPaste(unittest.TestCase):
+    def test_post_paste_key_sequence_and_ctrl_release(self):
+        fake = _FakeU32(post_ok=True)
+        u = fake.make()
+        with mock.patch.object(win_input, "_u32", u), \
+                mock.patch("time.sleep"):
+            self.assertTrue(win_input.post_paste(HWND))
+        self.assertEqual([(c[1], c[2]) for c in fake.post_calls],
+                         [(win_input.WM_KEYDOWN, win_input.VK_V),
+                          (win_input.WM_KEYUP, win_input.VK_V)])
+        self.assertEqual(u.keybd_event.call_count, 2)
+        first = u.keybd_event.call_args_list[0][0]
+        second = u.keybd_event.call_args_list[1][0]
+        self.assertEqual(first[0], win_input.VK_CONTROL)
+        self.assertEqual(first[2], 0)
+        self.assertEqual(second[0], win_input.VK_CONTROL)
+        self.assertEqual(second[2], win_input._KEYEVENTF_KEYUP)
+
+    def test_post_paste_invalid_window_false(self):
+        fake = _FakeU32(is_window=False)
+        u = fake.make()
+        with mock.patch.object(win_input, "_u32", u), \
+                mock.patch("time.sleep"):
+            self.assertFalse(win_input.post_paste(HWND))
+        u.keybd_event.assert_not_called()
+
+    def test_post_paste_releases_ctrl_even_if_post_fails(self):
+        fake = _FakeU32(post_ok=False)
+        u = fake.make()
+        with mock.patch.object(win_input, "_u32", u), \
+                mock.patch("time.sleep"):
+            self.assertFalse(win_input.post_paste(HWND))
+        self.assertEqual(u.keybd_event.call_count, 2)
+        self.assertEqual(u.keybd_event.call_args_list[1][0][2],
+                         win_input._KEYEVENTF_KEYUP)
+
 if __name__ == "__main__":
     unittest.main()

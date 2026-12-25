@@ -835,33 +835,50 @@ class TestVisualBackend(unittest.TestCase):
         self.assertIn("你好", msgs[0].content)
         b.close()
 
-    @mock.patch("wx_backend.visual_backend.find_wechat_window", return_value=0x1234)
-    @mock.patch("wx_backend.visual_backend.capture_window",
-                return_value=_solid((200, 200), (255, 255, 255)))
-    @mock.patch("wx_backend.visual_backend.VisualBackend._input_box_rect",
-                return_value=(100, 160, 80, 30))
-    @mock.patch("pyperclip.copy")
-    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
-    @mock.patch("pyautogui.hotkey")
-    @mock.patch("pyautogui.press")
-    def test_send_text_uses_clipboard_paste(self, _press, _hotkey, _click,
-                                            _copy, _rect, _cap, _find):
-        """发送中文必须走剪贴板粘贴，不能 typewrite 逐键模拟。
-
-        RED 复现：真机日志 🤖→[联系人丁] 显示正常回复，但微信输入框实际
-        只出现'（）'——pyautogui.typewrite 逐键模拟对非 ASCII（中文）
-        无法映射键位，按键序列被中文输入法拦截成括号。
-        """
+    def test_send_text_background_uses_wm_char(self):
+        """默认新方案：后台点击输入框 + WM_CHAR + PostMessage 回车，不置前、不碰剪贴板。"""
         b = VisualBackend()
-        b.connect()
-        self.assertTrue(b.send_text("联系人丁", "你好呀"))
-        _click.assert_called_once()
+        b._hwnd = 0x1234
+        with mock.patch.object(VisualBackend, "_input_box_rect",
+                               return_value=(100, 160, 80, 30)), \
+             mock.patch.object(VisualBackend, "_click") as _click, \
+             mock.patch("wx_backend.visual_backend.win_input.post_text",
+                        return_value=True) as _post, \
+             mock.patch("wx_backend.visual_backend.win_input.post_enter",
+                        return_value=True) as _enter, \
+             mock.patch.object(VisualBackend, "_foreground") as _fg, \
+             mock.patch("pyperclip.copy") as _copy, \
+             mock.patch("pyautogui.hotkey") as _hotkey, \
+             mock.patch("pyautogui.press") as _press, \
+             mock.patch("time.sleep"):
+            self.assertTrue(b.send_text("联系人丁", "你好呀"))
+        _click.assert_called_once_with(140, 175)
+        _post.assert_called_once_with(0x1234, "你好呀")
+        _enter.assert_called_once_with(0x1234)
+        _fg.assert_not_called()
+        _copy.assert_not_called()
+        _hotkey.assert_not_called()
+        _press.assert_not_called()
+
+    def test_send_text_clipboard_mode_uses_paste(self):
+        """旧方案（send_mode=clipboard）：保留置前 + 剪贴板粘贴 + 回车旧行为。"""
+        b = VisualBackend()
+        b._hwnd = 0x1234
+        b.send_mode = "clipboard"
+        with mock.patch.object(VisualBackend, "_input_box_rect",
+                               return_value=(100, 160, 80, 30)), \
+             mock.patch.object(VisualBackend, "_click") as _click, \
+             mock.patch.object(VisualBackend, "_foreground") as _fg, \
+             mock.patch("pyperclip.copy") as _copy, \
+             mock.patch("pyautogui.hotkey") as _hotkey, \
+             mock.patch("pyautogui.press") as _press, \
+             mock.patch("time.sleep"):
+            self.assertTrue(b.send_text("联系人丁", "你好呀"))
+        _fg.assert_called_once()
+        _click.assert_called_once_with(140, 175)
         _copy.assert_called_once_with("你好呀")
         _hotkey.assert_called_once_with("ctrl", "v")
         _press.assert_called_once_with("enter")
-        _press.assert_called_once_with("enter")
-        b.close()
-
     @mock.patch("wx_backend.visual_backend.find_wechat_window", return_value=None)
     def test_register_then_auto_selects_visual_no_window(self, _find):
         from wx_backend.visual_backend import register as reg_visual
@@ -2169,3 +2186,25 @@ class TestDefaultRightHalfRect(unittest.TestCase):
             ok = vb.position_window_visible(0x1234, 1280, 0, 1280, 1600)
         self.assertTrue(ok)
         self.assertEqual(captured["rect"], (1270, 0, 1300, 1610))
+
+class TestBackgroundSendMode(unittest.TestCase):
+    """后台发送（默认新方案）与旧方案切换：刷新/文件/表情包不置前、不走剪贴板。"""
+
+    def test_backend_send_mode_defaults_background(self):
+        b = VisualBackend()
+        self.assertEqual(b.send_mode, "background")
+
+    def test_refresh_default_background_no_foreground(self):
+        b = VisualBackend()
+        b._hwnd = 0x1234
+        with mock.patch("wx_backend.visual_backend.capture_window",
+                        return_value=_solid((200, 200), (255, 255, 255))), \
+             mock.patch.object(b, "_foreground") as _fg:
+            b._refresh(force=True)
+            _fg.assert_not_called()
+            b._refresh(force=True, foreground=True)
+            _fg.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

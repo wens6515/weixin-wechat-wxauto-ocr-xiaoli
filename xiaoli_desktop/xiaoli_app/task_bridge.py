@@ -229,6 +229,145 @@ def set_clipboard_files(filepaths):
         return False
 
 
+# 剪贴板快照只覆盖可安全复制的 HGLOBAL 标准格式与少量常用注册格式；
+# 位图句柄/图元文件/OLE 私有格式不纳入（避免恢复出无效句柄）。
+_CLIP_SNAPSHOT_STD = {1, 4, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17}
+_CLIP_SNAPSHOT_NAMES = {"HTML Format", "Rich Text Format", "PNG"}
+
+
+def snapshot_clipboard():
+    """快照当前剪贴板，返回 [(format_id, bytes), ...]；失败返回 None。
+
+    供后台发送临时占用剪贴板后恢复原内容（文本/HTML/文件列表/图片 DIB 等
+    HGLOBAL 格式）。GDI 句柄格式与私有注册格式跳过。
+    """
+    import ctypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.CloseClipboard.restype = ctypes.c_int
+    user32.EnumClipboardFormats.argtypes = [ctypes.c_uint]
+    user32.EnumClipboardFormats.restype = ctypes.c_uint
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.GetClipboardFormatNameW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_int]
+    kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    opened = False
+    try:
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            return None
+        snap = []
+        fmt = 0
+        while True:
+            fmt = int(user32.EnumClipboardFormats(fmt))
+            if not fmt:
+                break
+            if fmt < 0xC000:
+                if fmt not in _CLIP_SNAPSHOT_STD:
+                    continue
+            else:
+                name = ctypes.create_unicode_buffer(128)
+                user32.GetClipboardFormatNameW(fmt, name, 128)
+                if name.value not in _CLIP_SNAPSHOT_NAMES:
+                    continue
+            h = user32.GetClipboardData(fmt)
+            if not h:
+                continue
+            size = kernel32.GlobalSize(h)
+            if not size:
+                continue
+            p = kernel32.GlobalLock(h)
+            if not p:
+                continue
+            try:
+                data = ctypes.string_at(p, size)
+            finally:
+                kernel32.GlobalUnlock(h)
+            snap.append((fmt, data))
+        return snap
+    except Exception as e:
+        logger.warning(f"[剪贴板] 快照失败: {e}")
+        return None
+    finally:
+        if opened:
+            try:
+                user32.CloseClipboard()
+            except Exception:
+                pass
+
+
+def restore_clipboard(snapshot):
+    """把 snapshot_clipboard 的快照写回剪贴板；空快照=清空剪贴板。
+
+    snapshot 为 None（快照失败）时返回 False，不动剪贴板。
+    """
+    if snapshot is None:
+        return False
+    import ctypes
+    GMEM_MOVEABLE = 0x0002
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.CloseClipboard.restype = ctypes.c_int
+    user32.EmptyClipboard.restype = ctypes.c_int
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    opened = False
+    try:
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            return False
+        user32.EmptyClipboard()
+        ok_any = not snapshot
+        for fmt, data in snapshot:
+            if not data:
+                continue
+            h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not h:
+                continue
+            p = kernel32.GlobalLock(h)
+            if not p:
+                kernel32.GlobalFree(h)
+                continue
+            ctypes.memmove(p, data, len(data))
+            kernel32.GlobalUnlock(h)
+            if user32.SetClipboardData(int(fmt), h):
+                ok_any = True
+            else:
+                kernel32.GlobalFree(h)
+        return ok_any
+    except Exception as e:
+        logger.warning(f"[剪贴板] 恢复失败: {e}")
+        return False
+    finally:
+        if opened:
+            try:
+                user32.CloseClipboard()
+            except Exception:
+                pass
+
+
 def read_clipboard_files():
     """读回剪贴板 CF_HDROP 文件列表（自检 round-trip 用）。返回路径列表"""
     import ctypes

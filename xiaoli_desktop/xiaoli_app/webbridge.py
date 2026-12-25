@@ -184,7 +184,7 @@ _ALLOWED_KEYS = {
     "voice_mode", "tts_endpoint", "tts_timeout_seconds", "voice_max_seconds",
     "voice_profiles", "active_voice_profile_id",
     "chat_feature_overrides", "first_prompt_path", "bot_nickname",
-    "start_paused", "wechat_minimize_yield",
+    "start_paused", "wechat_minimize_yield", "send_mode",
     "no_reply_enabled", "global_memory_enabled", "shared_pool_enabled",
     "persona_state_enabled", "tool_reply_mode", "tool_reply_retry",
     "media_wait_mode", "media_wait_seconds", "media_wait_quiet_seconds",
@@ -230,7 +230,7 @@ _BOT_HOT_KEYS = {
     # 3.6.0：与 _ALLOWED_KEYS 同步（save_config 热写 bot 同名属性）
     "relationship_enabled",
     "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
-    "wechat_minimize_yield",
+    "wechat_minimize_yield", "send_mode",
     "ext_tools_enabled",
     "proactive_enabled", "proactive_interval_min", "proactive_interval_max",
     "proactive_idle_minutes", "proactive_cooldown_minutes",
@@ -800,6 +800,7 @@ class BridgeApi:
             "bot_nickname": cfg.get("bot_nickname", "小漓"),
             "start_paused": cfg.get("start_paused", True),
             "wechat_minimize_yield": cfg.get("wechat_minimize_yield", True),
+            "send_mode": ("clipboard" if str(cfg.get("send_mode", "background") or "").strip().lower() == "clipboard" else "background"),
             "web_search_enabled": cfg.get("web_search_enabled", True),
             "web_search_backend": cfg.get("web_search_backend", "local"),
             "task_enabled": cfg.get("task_enabled", False),
@@ -885,6 +886,10 @@ class BridgeApi:
             _wsb = str(cfg.get("web_search_backend") or "local").strip().lower()
             cfg["web_search_backend"] = _wsb if _wsb in ("local", "auto") else "local"
             patch = dict(patch, web_search_backend=cfg["web_search_backend"])
+        if "send_mode" in applied:
+            _sm = str(cfg.get("send_mode") or "background").strip().lower()
+            cfg["send_mode"] = _sm if _sm in ("background", "clipboard") else "background"
+            patch = dict(patch, send_mode=cfg["send_mode"])
         if "chat_feature_overrides" in applied:
             # 键归一化对齐旧 UI：memory_key（剥引号变体与空白）
             from .memory_store import memory_key
@@ -917,6 +922,10 @@ class BridgeApi:
                 if wx is not None:
                     wx.wechat_minimize_yield = bool(
                         patch["wechat_minimize_yield"])
+            if "send_mode" in applied:
+                wx = getattr(bot, "wx", None)
+                if wx is not None:
+                    wx.send_mode = getattr(bot, "send_mode", "background")
         # 远程面板三键有任一变更 → 按新配置启停/重启服务（token 不经 patch）
         if {"remote_enabled", "remote_lan", "remote_port"} & set(applied):
             self.sync_remote_server()

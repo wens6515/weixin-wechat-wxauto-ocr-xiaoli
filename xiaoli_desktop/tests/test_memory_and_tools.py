@@ -367,6 +367,38 @@ class TestGetConfigEchoesNewSwitches(unittest.TestCase):
         self.assertIs(misc.get("global_memory_enabled"), True)
         self.assertIs(misc.get("shared_pool_enabled"), True)
 
+    def test_send_mode_defaults_background_and_normalizes(self):
+        from types import SimpleNamespace
+        from xiaoli_app.webbridge import BridgeApi
+        ctx = SimpleNamespace(cfg={}, cfg_path="unused.json",
+                              cards_dir=tempfile.mkdtemp(prefix="bri_"),
+                              engine=None)
+        self.assertEqual(BridgeApi(ctx).get_config()["misc"]["send_mode"],
+                         "background")
+        ctx.cfg["send_mode"] = "CLIPBOARD"
+        self.assertEqual(BridgeApi(ctx).get_config()["misc"]["send_mode"],
+                         "clipboard")
+        ctx.cfg["send_mode"] = "garbage"
+        self.assertEqual(BridgeApi(ctx).get_config()["misc"]["send_mode"],
+                         "background")
+
+    def test_save_config_send_mode_hot_writes_bot_and_wx(self):
+        import os
+        from types import SimpleNamespace
+        from xiaoli_app.webbridge import BridgeApi
+        tmp = tempfile.mkdtemp(prefix="bri_sm_")
+        cfg = {}
+        wx = SimpleNamespace(send_mode="background")
+        bot = SimpleNamespace(wx=wx)
+        ctx = SimpleNamespace(cfg=cfg, cfg_path=os.path.join(tmp, "config.json"),
+                              cards_dir=tempfile.mkdtemp(prefix="bri_cards_"),
+                              engine=SimpleNamespace(bot=bot))
+        r = BridgeApi(ctx).save_config({"send_mode": "CLIPBOARD"})
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(cfg["send_mode"], "clipboard")
+        self.assertEqual(bot.send_mode, "clipboard")
+        self.assertEqual(wx.send_mode, "clipboard")
+
 
 # ---------- 私聊多消息合并不再逐行加发送者名（方案 A） ----------
 

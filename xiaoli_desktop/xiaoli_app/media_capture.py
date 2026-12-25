@@ -76,6 +76,7 @@ class MediaCaptureMixin:
 
         逐框捕获本体在 _capture_media_rects（引用联动流程对指定矩形复用
         同一机制）。"""
+        self._foreground_wechat()
         boxes_fn = getattr(self.wx, "media_screen_boxes", None)
         rects = (boxes_fn(min_top=min_top, exclude_rows=exclude_rows)
                  if boxes_fn is not None else [])
@@ -90,6 +91,16 @@ class MediaCaptureMixin:
         from wx_backend.win_input import click_wechat
         return click_wechat(getattr(self.wx, "_hwnd", None), x, y)
 
+    def _foreground_wechat(self):
+        """媒体捕获链路保持强制置前微信（用户定案：语音发送与媒体捕获暂
+        不后台化——点击打开查看器 + Ctrl+C/ESC + 屏幕截图仍依赖前台）。"""
+        fg = getattr(self.wx, "_foreground", None)
+        if callable(fg):
+            try:
+                fg()
+            except Exception as e:
+                logger.debug(f"[媒体] 置前微信失败: {e}")
+
     def _capture_media_rects(self, rects):
         """对给定屏幕矩形逐个捕获（点击 → 查看器判定分支），返回临时文件
         路径列表（时间正序）。单张失败跳过，不拖垮整批。
@@ -103,6 +114,7 @@ class MediaCaptureMixin:
 
         微信 RWTemp 临时文件生命周期不受控，复制一份到自己的临时文件再返回。
         """
+        self._foreground_wechat()
         paths = []
         for (ml, mt, mr, mb) in rects:
             try:
@@ -170,6 +182,7 @@ class MediaCaptureMixin:
         点击无查看器的媒体 = 表情包——截主窗口当前画面裁出该块（动图取
         当前帧）。矩形是点击前测得的屏幕坐标，表情点击不改变布局，仍有效。"""
         try:
+            self._foreground_wechat()
             hwnd = find_window_by_title("微信")
             if not hwnd:
                 logger.warning("[表情] 未找到微信主窗口")

@@ -2010,6 +2010,8 @@ function refreshSettings() {
   $("#cbRelationship").checked = !!m.relationship_enabled;
   $("#cbQuietHours").checked = !!m.quiet_hours_enabled;
   const cm = $("#cbMinYield"); if (cm) cm.checked = m.wechat_minimize_yield !== false;
+  $$("#sendModeSeg button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === (m.send_mode || "background")));
   $("#spQuietStart").value = m.quiet_hours_start || "00:00";
   $("#spQuietEnd").value = m.quiet_hours_end || "07:00";
   $("#cbExtTools").checked = !!m.ext_tools_enabled;
@@ -2285,6 +2287,19 @@ $("#cbMinYield").addEventListener("change", async (e) => {
     ? "已开启：微信最小化时让权暂停，不再自动拉回窗口"
     : "已关闭：微信最小化时自动恢复窗口（旧行为）") : "保存失败",
     r.ok ? "ok" : "err");
+});
+/* ---- 消息发送方式（后台发送 / 剪贴板粘贴） ---- */
+$("#sendModeSeg").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-v]");
+  if (!btn) return;
+  const v = btn.dataset.v === "clipboard" ? "clipboard" : "background";
+  const r = await API.save_config({ send_mode: v });
+  if (!r.ok) { toast("保存失败", "err"); return; }
+  $$("#sendModeSeg button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.v === v));
+  toast(v === "clipboard"
+    ? "已切换为剪贴板粘贴（旧方案）：发送时会置前微信并占用剪贴板"
+    : "已切换为后台发送（新方案）：不抢前台，粘贴后自动恢复剪贴板", "ok");
 });
 /* ---- 扩展工具 ---- */
 let extEditingFile = "";   // 正在编辑的 manifest 文件名（改名编辑时用于删旧）
