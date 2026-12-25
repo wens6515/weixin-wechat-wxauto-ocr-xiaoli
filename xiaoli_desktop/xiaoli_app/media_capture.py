@@ -81,6 +81,15 @@ class MediaCaptureMixin:
                  if boxes_fn is not None else [])
         return self._capture_media_rects(rects or [])
 
+    def _click_at(self, x, y):
+        """媒体框点击：走 wx 后端的统一定向点击入口（防误点遮挡在微信上的
+        通知/弹窗）；后端未提供 _click 时退回 win_input（同样带遮挡校验）。"""
+        click = getattr(self.wx, "_click", None)
+        if callable(click):
+            return click(x, y)
+        from wx_backend.win_input import click_wechat
+        return click_wechat(getattr(self.wx, "_hwnd", None), x, y)
+
     def _capture_media_rects(self, rects):
         """对给定屏幕矩形逐个捕获（点击 → 查看器判定分支），返回临时文件
         路径列表（时间正序）。单张失败跳过，不拖垮整批。
@@ -97,7 +106,7 @@ class MediaCaptureMixin:
         paths = []
         for (ml, mt, mr, mb) in rects:
             try:
-                pyautogui.click((ml + mr) // 2, (mt + mb) // 2)
+                self._click_at((ml + mr) // 2, (mt + mb) // 2)
                 time.sleep(1.0)  # 等预览窗打开
                 viewer_open = find_window_by_title("图片和视频") is not None
                 copied = self._copy_image_from_viewer() if viewer_open else None

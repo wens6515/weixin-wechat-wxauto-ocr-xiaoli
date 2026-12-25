@@ -183,6 +183,10 @@
               <span id="setupBannerText"></span>
               <button class="mini-btn" id="setupBannerGo">去配置</button>
             </div>
+            <div class="glass setup-banner" id="yieldBanner" hidden>
+              <svg class="ic"><use href="#i-power"/></svg>
+              <span id="yieldBannerText"></span>
+            </div>
 
             <!-- 主控卡 -->
             <div class="glass master-card">
@@ -198,6 +202,13 @@
                 <div class="stat-line"><span class="stat-k">监听方式</span><span class="stat-v">未读红圈驱动 · 零 OCR 几何链路</span></div>
                 <div class="stat-line"><span class="stat-k">活跃触发器</span><span class="stat-v" id="statTriggers">—</span></div>
                 <div class="stat-line"><span class="stat-k">启动策略</span><span class="stat-v" id="statPaused">—</span></div>
+                <div class="stat-line" id="pauseChipRow" hidden><span class="stat-k">临时暂停</span>
+                  <span class="stat-v" style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button class="mini-btn ghost" data-pause-min="15">15 分钟</button>
+                    <button class="mini-btn ghost" data-pause-min="30">30 分钟</button>
+                    <button class="mini-btn ghost" data-pause-min="60">1 小时</button>
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -498,8 +509,25 @@
 
       <!-- ================= 日志页 ================= -->
       <section class="page" data-page="logs">
-        <h1 class="page-title">运行日志</h1>
-        <div class="glass log-card page-log-card">
+        <div class="page-title-row">
+          <h1 class="page-title">日志与回执</h1>
+          <div class="seg" id="logTabSeg">
+            <button data-v="activity" class="active">运行回执</button>
+            <button data-v="raw">原始日志</button>
+          </div>
+        </div>
+        <div class="glass log-card page-log-card" id="actCard">
+          <div class="log-head">
+            <svg class="ic"><use href="#i-file"/></svg><span>运行回执</span>
+            <div class="seg" id="actFilterSeg">
+              <button data-v="all" class="active">全部</button>
+              <button data-v="issue">只看异常</button>
+            </div>
+            <button class="mini-btn ghost" id="btnActClear"><svg class="ic"><use href="#i-broom"/></svg>清空回执</button>
+          </div>
+          <div class="act-body" id="activityBody"></div>
+        </div>
+        <div class="glass log-card page-log-card" id="rawLogCard" hidden>
           <div class="log-head">
             <svg class="ic"><use href="#i-file"/></svg><span>bot_run.log</span>
             <span class="log-live"><span class="live-dot"></span>实时增量</span>
@@ -619,6 +647,17 @@
           <div class="dir-row"><span class="dir-k">天枢工作目录</span><code id="edTianshuWorkdir"></code><span class="dir-note">随任务目录自动跟随</span></div>
           <div class="dir-row"><span class="dir-k">首轮提示词</span><code id="edFirstPrompt"></code>
             <button class="mini-btn ghost" id="btnPickPrompt">选择文件…</button><button class="mini-btn ghost" id="btnClearPrompt">恢复内置</button></div>
+        </div>
+
+        <!-- 备份与恢复 -->
+        <div class="glass sec-card" id="sec-backup" data-group="system">
+          <div class="card-title"><svg class="ic"><use href="#i-download"/></svg>备份与恢复
+            <span class="title-hint">备份设置、角色卡、记忆、触发器、用量、扩展工具与表情包；不含日志、诊断包与任务目录 wxauto</span></div>
+          <div class="editor-actions">
+            <button class="mini-btn ghost" id="btnBackupExport"><svg class="ic"><use href="#i-download"/></svg>导出完整备份</button>
+            <button class="mini-btn ghost" id="btnBackupRestore"><svg class="ic"><use href="#i-refresh"/></svg>从备份恢复…</button>
+          </div>
+          <p class="confirm-text" style="margin-top:8px">备份存到程序目录 backups/。API Key 为 Windows 账户加密：同一账户恢复可直接用，换机/换账户需在「模型」页重填。恢复前会自动备份当前数据并停止引擎，完成后需重启小漓。</p>
         </div>
 
         <!-- 小漓身份 -->
@@ -887,6 +926,15 @@
             <label class="form-item"><span>开始</span><input id="spQuietStart" type="time"></label>
             <label class="form-item"><span>结束</span><input id="spQuietEnd" type="time"></label>
             <div class="form-item"><span>&nbsp;</span><small style="color:var(--muted)">如 00:00 ~ 07:00</small></div>
+          </div>
+        </div>
+
+        <!-- 挂机与窗口 -->
+        <div class="glass sec-card" id="sec-coexist" data-group="auto">
+          <div class="card-title"><svg class="ic"><use href="#i-display"/></svg>挂机与窗口</div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>微信被最小化时不自动恢复（让权暂停）</b><small>开启：你最小化微信时小漓不硬拉回窗口，而是暂停监听并在首页提示；把微信恢复显示后自动继续。关闭：保持旧行为（自动把最小化窗口恢复）</small></div>
+            <label class="switch"><input type="checkbox" id="cbMinYield"><span class="track"></span></label>
           </div>
         </div>
 

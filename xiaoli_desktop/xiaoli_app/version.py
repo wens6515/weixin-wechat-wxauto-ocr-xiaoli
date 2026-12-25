@@ -4,4 +4,4 @@
 发版时与 dist/小漓.iss、README 横幅/下载链接、更新记录同步改这里的
 APP_VERSION——GitHub Releases 检查以它和最新 release tag 比对。
 """
-APP_VERSION = "3.5.5"
+APP_VERSION = "3.5.6"

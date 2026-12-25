@@ -841,7 +841,7 @@ class TestVisualBackend(unittest.TestCase):
     @mock.patch("wx_backend.visual_backend.VisualBackend._input_box_rect",
                 return_value=(100, 160, 80, 30))
     @mock.patch("pyperclip.copy")
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("pyautogui.hotkey")
     @mock.patch("pyautogui.press")
     def test_send_text_uses_clipboard_paste(self, _press, _hotkey, _click,
@@ -1561,7 +1561,7 @@ class TestIterUnreadSessions(unittest.TestCase):
                 return_value=_solid_with_badge())
     @mock.patch("wx_backend.visual_backend.VisualBackend._is_row_selected",
                 side_effect=[False, True])   # 判定「未选中」→ 点击后复验「已选中」
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("time.sleep")
     def test_yields_only_badged_session(self, _sleep, _click, _sel, _refresh):
         """只产出带红圈的条目；**全程零 OCR**（会话名由下游联合 OCR 给出）。
@@ -1633,7 +1633,7 @@ class TestIterUnreadSessions(unittest.TestCase):
                 return_value=_solid_with_badge())
     @mock.patch("wx_backend.visual_backend.VisualBackend._is_row_selected",
                 side_effect=[False, True])
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("time.sleep")
     def test_iter_unread_yields_position_entries(self, _sleep, _click, _sel,
                                                  _refresh):
@@ -1656,7 +1656,7 @@ class TestSelectedRowHighlight(unittest.TestCase):
         b._session_coords = {"联系人丁": (30, 50)}  # 屏幕坐标（窗口偏移 0 = 截图坐标）
         return b
 
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
                 return_value=_solid_with_highlight_rows())
     @mock.patch("wx_backend.visual_backend.VisualBackend.read_title",
@@ -1672,7 +1672,7 @@ class TestSelectedRowHighlight(unittest.TestCase):
         self.assertTrue(b._is_row_selected(50), "高亮行（选中）应命中缓存选中色")
         self.assertFalse(b._is_row_selected(150), "非高亮行（未选中）不应命中")
 
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
                 return_value=_solid_with_highlight_rows())
     def test_switch_chat_highlight_hit_skips_click(self, _refresh, _click):
@@ -1682,7 +1682,7 @@ class TestSelectedRowHighlight(unittest.TestCase):
         self.assertTrue(b._switch_chat("联系人丁"))
         _click.assert_not_called()
 
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
                 return_value=_solid((200, 200), (255, 255, 255)))
     @mock.patch("wx_backend.visual_backend.VisualBackend.read_title",
@@ -1697,7 +1697,7 @@ class TestSelectedRowHighlight(unittest.TestCase):
     @mock.patch("wx_backend.visual_backend.VisualBackend.iter_sessions")
     @mock.patch("wx_backend.visual_backend.VisualBackend.resolve_chat_coord",
                 return_value=(30, 50))
-    @mock.patch("pyautogui.click")
+    @mock.patch("wx_backend.visual_backend.VisualBackend._click")
     @mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
                 return_value=_solid((200, 200), (255, 255, 255)))
     @mock.patch("wx_backend.visual_backend.VisualBackend.read_title",

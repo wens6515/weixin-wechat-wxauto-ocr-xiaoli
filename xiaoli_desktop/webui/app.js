@@ -23,6 +23,7 @@ const S = {
   replyStyles: [],
   memChat: "", memMode: "overview", deepOffset: 0, deepQuery: "", memRows: [],
   trigRows: [], engineState: "loading", lastTrend: null, docsUrl: "",
+  pausedUntil: null, actRows: [], actFilter: "all",
 };
 
 /* ============================================================
@@ -533,8 +534,9 @@ const STATE_LABEL = {
   paused: ["继续运行", "i-power"], stopped: ["已停止", "i-power"],
   error: ["重新初始化", "i-power"],
 };
-function applyEngineState(state, paused, error) {
+function applyEngineState(state, paused, error, pausedUntil) {
   if (state === "loading") return;
+  if (pausedUntil !== undefined) S.pausedUntil = pausedUntil;
   S.engineState = state;
   const btn = $("#powerBtn");
   const label = STATE_LABEL[state] || ["—", "i-power"];
@@ -549,12 +551,23 @@ function applyEngineState(state, paused, error) {
   const stEl = $("#engineState");
   stEl.classList.remove("ok", "warn", "bad");
   if (state === "running") { stEl.textContent = "运行中 · 自动回复开启"; stEl.classList.add("ok"); }
-  else if (state === "paused") { stEl.textContent = "已暂停 · 等你回来"; stEl.classList.add("warn"); }
+  else if (state === "paused") {
+    let ptext = "已暂停 · 等你回来";
+    if (S.pausedUntil) {
+      const left = Math.max(1, Math.round((S.pausedUntil * 1000 - Date.now()) / 60000));
+      const hm = new Date(S.pausedUntil * 1000).toLocaleTimeString("zh-CN",
+        { hour: "2-digit", minute: "2-digit" });
+      ptext = `已暂停 · ${hm} 自动恢复（约 ${left} 分钟）`;
+    }
+    stEl.textContent = ptext; stEl.classList.add("warn");
+  }
   else if (state === "error") { stEl.textContent = "初始化失败" + (error ? "：" + error : ""); stEl.classList.add("bad"); }
   else if (state === "stopped") stEl.textContent = "引擎已停止";
   else if (state === "initializing") stEl.textContent = "正在初始化…";
   else if (state === "initialized") { stEl.textContent = "已就绪，点击「启动 bot」"; stEl.classList.add("ok"); }
   else stEl.textContent = "尚未初始化";
+  const pcr = $("#pauseChipRow");
+  if (pcr) pcr.hidden = state !== "running";
   const pill = $("#runPill");
   pill.classList.toggle("paused", state === "paused" || state === "error");
   $("#runPillText").textContent =
@@ -576,8 +589,30 @@ $("#powerBtn").addEventListener("click", async () => {
   else if (st === "running") await API.engine_action("pause");
   else if (st === "paused") await API.engine_action("resume");
   const r = await API.get_status();
-  if (r.ok) applyEngineState(r.state, r.paused, r.error);
+  if (r.ok) applyEngineState(r.state, r.paused, r.error, r.paused_until);
 });
+
+/* ---- 定时暂停（15/30/60 分钟，到点自动恢复） ---- */
+$$("[data-pause-min]").forEach((b) => b.addEventListener("click", async () => {
+  const mins = Number(b.dataset.pauseMin || 0);
+  const r = await API.engine_action("pause", mins);
+  if (!r.ok) { toast(r.error || "暂停失败", "err"); return; }
+  const st = await API.get_status();
+  if (st.ok) applyEngineState(st.state, st.paused, st.error, st.paused_until);
+  toast(`已暂停 ${mins} 分钟，到点自动恢复`, "ok");
+}));
+
+/* ---- 最小化让权提示条 ---- */
+function applyYield(reason) {
+  const el = $("#yieldBanner"), tx = $("#yieldBannerText");
+  if (!el || !tx) return;
+  if (reason === "minimized") {
+    tx.textContent = "已让权：微信窗口被最小化——已暂停监听，不自动拉起窗口；恢复显示微信后自动继续";
+    el.hidden = false;
+  } else {
+    el.hidden = true;
+  }
+}
 
 /* ---- 初始化失败弹窗：原因 + 现场检测 + 修复指引 ---- */
 async function showEngineError() {
@@ -760,7 +795,94 @@ $("#btnExportDiag").addEventListener("click", async () => {
   toast(`诊断包已导出：${r.path}`, "ok");
   API.reveal_path(r.path);   // 远程模式该方法被服务端拒绝，仅本地打开文件夹
 });
+/* ---- 完整备份 / 恢复 ---- */
+$("#btnBackupExport").addEventListener("click", async () => {
+  const r = await withBusy($("#btnBackupExport"), () => API.backup_export());
+  if (!r.ok) { toast(r.error || "导出失败", "err"); return; }
+  toast(`完整备份已导出（${r.count} 个文件）：${r.path}`, "ok");
+  API.reveal_path(r.path);
+});
+$("#btnBackupRestore").addEventListener("click", async () => {
+  const info = await API.backup_pick_restore();
+  if (!info.ok) { toast(info.error || "无法读取备份文件", "err"); return; }
+  if (info.canceled) return;
+  const when = info.created_at
+    ? new Date(info.created_at * 1000).toLocaleString("zh-CN") : "未知时间";
+  const mb = (Number(info.total_size || 0) / 1024 / 1024).toFixed(1);
+  const ok = await confirmModal("从备份恢复",
+    `备份时间：${when}\n版本：${info.app_version || "未知"}\n文件数：${info.files}（约 ${mb} MB）\n\n` +
+    "恢复会停止当前引擎，先用当前数据自动备份，再覆盖同名文件；完成后需要重启小漓。确定恢复？");
+  if (!ok) return;
+  const r = await withBusy($("#btnBackupRestore"), () => API.backup_restore(info.path));
+  if (!r.ok) { toast(r.error || "恢复失败", "err"); return; }
+  const exit = await confirmModal("恢复完成",
+    `已恢复 ${r.restored} 个文件${r.failed?.length ? `（${r.failed.length} 个失败）` : ""}。\n` +
+    `当前数据已自动备份到：\n${r.auto_backup || "（无）"}\n\n` +
+    "需要重启小漓才能生效。点「确定」立即退出小漓，重新打开即可。");
+  if (exit) { await API.quit_app(); }
+});
+/* ---- 运行回执（结构化事件：谁 / 为什么 / 结果 / 耗时） ---- */
+const ACT_STATUS_LABEL = { ok: "完成", skip: "跳过", issue: "异常", info: "信息" };
+function actTimeText(ts) {
+  try { return new Date((ts || 0) * 1000).toLocaleTimeString("zh-CN", { hour12: false }); }
+  catch (e) { return "—"; }
+}
+function renderActivity() {
+  const body = $("#activityBody");
+  if (!body) return;
+  const rows = S.actRows.filter((r) => S.actFilter !== "issue" || r.status === "issue");
+  if (!rows.length) {
+    body.innerHTML = `<div class="act-empty">${S.actFilter === "issue"
+      ? "暂无异常记录" : "还没有回执——有消息处理后会出现在这里"}</div>`;
+    return;
+  }
+  body.innerHTML = rows.map((r) => {
+    const st = esc(r.status || "info");
+    const dur = r.duration_ms ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : "";
+    const cost = (r.cost !== undefined && r.cost !== null)
+      ? ` · ¥${Number(r.cost).toFixed(4)}` : "";
+    const chat = r.chat ? `<span class="act-chat">${esc(r.chat)}</span>` : "";
+    const sum = r.summary ? `<div class="act-sum">${esc(r.summary)}</div>` : "";
+    return `<div class="act-row ${st}"><span class="act-dot"></span>` +
+      `<span class="act-time">${esc(actTimeText(r.ts))}</span>` +
+      `<span class="act-main"><div class="act-title"><b>${esc(r.title || "")}</b>${chat}` +
+      `<span class="act-tag">${esc(ACT_STATUS_LABEL[r.status] || "信息")}${dur}${cost}</span></div>${sum}</span></div>`;
+  }).join("");
+}
+function addActivityItems(items) {
+  const seen = new Set(S.actRows.map((r) => r.rid));
+  const fresh = (items || []).filter((r) => r && r.rid && !seen.has(r.rid));
+  if (!fresh.length) return;
+  S.actRows = [...fresh.slice().reverse(), ...S.actRows].slice(0, 500);
+  renderActivity();
+}
+function loadActivity() {
+  return API.activity_list(200).then((r) => {
+    if (r && r.ok) { S.actRows = r.rows || []; renderActivity(); }
+  });
+}
+$("#btnActClear").addEventListener("click", async () => {
+  const r = await API.activity_clear();
+  if (r && r.ok) { S.actRows = []; renderActivity(); toast("回执已清空", "ok"); }
+});
+$("#actFilterSeg").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  S.actFilter = b.dataset.v || "all";
+  $$("#actFilterSeg button").forEach((x) => x.classList.toggle("active", x === b));
+  renderActivity();
+});
+$("#logTabSeg").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  $$("#logTabSeg button").forEach((x) => x.classList.toggle("active", x === b));
+  const raw = b.dataset.v === "raw";
+  $("#actCard").hidden = raw;
+  $("#rawLogCard").hidden = !raw;
+});
+
 function initLogPage() {
+  loadActivity();
   const body = $("#logPageBody");
   if (body.children.length) return;   // 已初始化过：增量推送持续追加
   API.tail_log().then((r) => {
@@ -1887,6 +2009,7 @@ function refreshSettings() {
   $("#cbPersonaState").checked = !!m.persona_state_enabled;
   $("#cbRelationship").checked = !!m.relationship_enabled;
   $("#cbQuietHours").checked = !!m.quiet_hours_enabled;
+  const cm = $("#cbMinYield"); if (cm) cm.checked = m.wechat_minimize_yield !== false;
   $("#spQuietStart").value = m.quiet_hours_start || "00:00";
   $("#spQuietEnd").value = m.quiet_hours_end || "07:00";
   $("#cbExtTools").checked = !!m.ext_tools_enabled;
@@ -2155,6 +2278,14 @@ async function saveQuietWindow() {
 }
 $("#spQuietStart").addEventListener("change", saveQuietWindow);
 $("#spQuietEnd").addEventListener("change", saveQuietWindow);
+/* ---- 微信最小化让权 ---- */
+$("#cbMinYield").addEventListener("change", async (e) => {
+  const r = await API.save_config({ wechat_minimize_yield: e.target.checked });
+  toast(r.ok ? (e.target.checked
+    ? "已开启：微信最小化时让权暂停，不再自动拉回窗口"
+    : "已关闭：微信最小化时自动恢复窗口（旧行为）") : "保存失败",
+    r.ok ? "ok" : "err");
+});
 /* ---- 扩展工具 ---- */
 let extEditingFile = "";   // 正在编辑的 manifest 文件名（改名编辑时用于删旧）
 let extEditingEnabled = true;
@@ -3334,7 +3465,8 @@ $("#tgDone").addEventListener("click", async () => {
    ============================================================ */
 onPush((evt, p) => {
   if (evt === "tick") {
-    if (p.state) applyEngineState(p.state, p.paused, p.error);
+    if (p.state) applyEngineState(p.state, p.paused, p.error, p.paused_until);
+    applyYield(p.yield_reason);
     if (p.bus_error) {
       toast("引擎错误：" + String(p.bus_error).slice(0, 90), "err");
       /* 初始化失败（engine error 态）弹诊断弹窗；运行中的主循环异常只 toast
@@ -3352,6 +3484,8 @@ onPush((evt, p) => {
     onVoiceTestResult(p);
   } else if (evt === "sticker_retag") {
     onStickerRetag(p);
+  } else if (evt === "activity") {
+    if (p.items?.length) addActivityItems(p.items);
   }
 });
 
@@ -3439,7 +3573,8 @@ requestAnimationFrame(() =>
   applyFollowSystem();
   const st = await API.get_status();
   if (st.ok) {
-    applyEngineState(st.state, st.paused, st.error);
+    applyEngineState(st.state, st.paused, st.error, st.paused_until);
+    applyYield(st.yield_reason);
     $("#verBadge").textContent = "v" + st.version;
     $("#statPaused").textContent = (S.misc.start_paused ? "启动即暂停（点主按钮开始）" : "启动即运行");
   }

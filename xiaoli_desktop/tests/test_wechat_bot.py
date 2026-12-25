@@ -833,7 +833,7 @@ class TestImageCaptureBranches(unittest.TestCase):
              _mock.patch.object(bot, "_crop_media_region") as crop:
             out = bot._capture_media_images("联系人丁")
         self.assertEqual(out, ["/tmp/orig.jpg"])
-        pg.click.assert_called_once_with(160, 260)  # 媒体矩形中心
+        bot.wx._click.assert_called_once_with(160, 260)  # 媒体矩形中心
         fw.assert_called_with("图片和视频")
         copy.assert_called_once()
         pg.hotkey.assert_not_called()               # Ctrl+C 在 copy helper 内
@@ -886,8 +886,8 @@ class TestImageCaptureBranches(unittest.TestCase):
              _mock.patch.object(bot, "_crop_media_region") as crop:
             out = bot._capture_media_images("联系人丁")
         self.assertEqual(out, ["/tmp/a.jpg", "/tmp/b.jpg"])
-        pg.click.assert_any_call(160, 260)  # 第一张中心
-        pg.click.assert_any_call(160, 460)  # 第二张中心
+        bot.wx._click.assert_any_call(160, 260)  # 第一张中心
+        bot.wx._click.assert_any_call(160, 460)  # 第二张中心
         crop.assert_not_called()
 
     def test_min_top_passthrough_to_backend(self):

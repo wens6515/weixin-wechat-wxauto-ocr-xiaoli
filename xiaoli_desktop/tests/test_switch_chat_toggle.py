@@ -48,7 +48,7 @@ def make_backend(titles, highlight=False, current="联系人丁"):
 
 class TestSwitchChatToggleGuard(unittest.TestCase):
     def _click_count(self, backend):
-        with mock.patch("pyautogui.click") as click, \
+        with mock.patch.object(VisualBackend, "_click", return_value=True) as click, \
                 mock.patch("time.sleep"):
             ok = backend._switch_chat(TARGET, force=False)
         return ok, click.call_count
@@ -79,7 +79,7 @@ class TestSwitchChatToggleGuard(unittest.TestCase):
         variant = '闲聊"集团'
         b = make_backend([OTHER_TITLE], highlight=False, current="")
         b._session_coords = {variant: (300, 294)}
-        with mock.patch("pyautogui.click") as click, mock.patch("time.sleep"):
+        with mock.patch.object(VisualBackend, "_click", return_value=True) as click, mock.patch("time.sleep"):
             ok = b._switch_chat(variant, force=False)
         self.assertTrue(ok)
         self.assertEqual(click.call_count, 0,

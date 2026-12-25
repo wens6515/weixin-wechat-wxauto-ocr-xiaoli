@@ -513,6 +513,9 @@ class AgentBot(WeChatBot):
                 # 归零（实质回复语义，与 _send_text 对齐）
                 self._add_history(chat_name, "assistant", sticker_mark)
                 self._pending_placeholders.pop(chat_name, None)
+                self._activity("ok", "已发送表情包", chat=chat_name,
+                               summary="、".join(stickers) or "表情包",
+                               reason="sticker_reply")
             return True
         logger.warning(f"[vision] 未知响应 kind={kind!r}，降级")
         return None
@@ -552,6 +555,13 @@ class AgentBot(WeChatBot):
             if k not in task_info:
                 task_info[k] = v
         task_id = dispatch_task(self.tasks_dir, task_info, attachment_paths)
+        if task_id:
+            self._activity("ok", "任务已投递天枢", chat=chat_name,
+                           summary=str(task_desc)[:80], reason="task_dispatched")
+        else:
+            self._activity("issue", "任务投递失败", chat=chat_name,
+                           summary=str(task_desc)[:80],
+                           reason="task_dispatch_failed")
         # 投递后幂等预授权天枢 CLI 读取任务目录（配置化授权 agent.permissions，
         # 常驻 CLI 重启后生效；dispatch 已确保 tasks_dir 存在，fail-closed 不跳过）
         try:
@@ -574,6 +584,9 @@ class AgentBot(WeChatBot):
             })
             if not title:
                 logger.warning(f"[天枢] 未定位到 CLI 窗口（{detail}），任务已投递但未唤起")
+                self._activity("issue", "未找到天枢 CLI 窗口", chat=chat_name,
+                               summary="任务已投递但未唤起天枢，请检查天枢配置",
+                               reason="tianshu_window_missing")
                 return True
             # 全自动模式由首启一次性引导的 /yes 保证（持久化，重启后仍生效，
             # 见 run_first_run_guide）——这里不再会话内切 YOLO（旧机制：
@@ -582,6 +595,9 @@ class AgentBot(WeChatBot):
             if not ok:
                 logger.error(f"[天枢] 唤起窗口失败: {title}，任务 {task_id} 保留在 {os.path.join(self.tasks_dir, task_id)}")
                 self._send_text("天枢窗口没找到，不过任务已经记下了，处理完我会把结果发给你～", chat_name, placeholder=True)
+                self._activity("issue", "唤起天枢窗口失败", chat=chat_name,
+                               summary=f"任务 {task_id} 已投递，保留在任务目录待处理",
+                               reason="tianshu_trigger_failed")
         except Exception as e:
             logger.error(f"[天枢] 唤起异常: {e}，任务已投递")
         return True
@@ -633,7 +649,14 @@ class AgentBot(WeChatBot):
             logger.warning("[表情包] 无法定位输入框，放弃发送")
             return False
         time.sleep(0.2)
-        pyautogui.click(box[0] + box[2] // 2, box[1] + box[3] // 2)
+        cx = box[0] + box[2] // 2
+        cy = box[1] + box[3] // 2
+        click = getattr(self.wx, "_click", None)
+        if callable(click):
+            click(cx, cy)
+        else:
+            from wx_backend.win_input import click_wechat
+            click_wechat(getattr(self.wx, "_hwnd", None), cx, cy)
         time.sleep(0.3)
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.6)
@@ -678,6 +701,17 @@ class AgentBot(WeChatBot):
                             logger.error(f"[回传] 文件发送失败，保留在任务目录: {fname}")
                 # 无论发送成败，任务结果都写入对话记忆（记忆记录的是任务产出，不是发送状态）
                 self._remember_task_result(chat, result)
+                files = result.get("files") or []
+                if status == "failed":
+                    self._activity("issue", "任务失败结果已回传", chat=chat,
+                                   summary=(reply_text or "任务处理失败")[:80],
+                                   reason="task_result_failed")
+                else:
+                    _sum = (reply_text or "任务完成")[:80]
+                    if files:
+                        _sum += f"（{len(files)} 个文件）"
+                    self._activity("ok", "任务成果已回传", chat=chat,
+                                   summary=_sum, reason="task_result")
             finally:
                 self._sending_lock = False
 
@@ -760,6 +794,8 @@ class AgentBot(WeChatBot):
             logger.info(f"[任务进度] {name} -> {chat}: {stage[:60]}")
             # 触发回复通道直发（旁路 _send_text 的占位归零语义，同定时/条件触发器）
             self._send_trigger_reply(stage, chat)
+            self._activity("info", "任务进度已转发", chat=chat,
+                           summary=stage[:80], reason="task_progress")
         for tid in list(self._progress_state.keys()):
             if tid not in active:
                 self._progress_state.pop(tid, None)
@@ -950,6 +986,9 @@ class AgentBot(WeChatBot):
                 trigger = self._reminder_trigger_text(chat, r, fire_hm)
                 mode, reply = self._trigger_generate_reply(chat, trigger)
                 if mode in ("silent", "sent"):
+                    self._activity("ok", "定时提醒已触发", chat=chat,
+                                   summary="已按触发器回递处理",
+                                   reason="trigger_fired")
                     continue
                 if mode != "reply":
                     if self._tool_reply_strict():
@@ -960,6 +999,9 @@ class AgentBot(WeChatBot):
                     reply = self.call_chat_ai(chat, trigger)
                 self._deliver_reply(chat, reply, trigger=True)
                 logger.info(f"[定时] 已触发 -> {chat}: {reply[:40]}")
+                self._activity("ok", "定时提醒已触发", chat=chat,
+                               summary=str(reply or "")[:80],
+                               reason="trigger_fired")
             except Exception as e:
                 logger.error(f"[定时] 触发失败 {rid}: {e}")
             finally:
@@ -1001,6 +1043,9 @@ class AgentBot(WeChatBot):
                 mode, reply = self._trigger_generate_reply(chat, trigger)
                 if mode in ("silent", "sent"):
                     logger.info(f"[状态监视] 已回递 -> {chat} ({kind})")
+                    self._activity("ok", "状态监视已回递", chat=chat,
+                                   summary=f"{kind}：{evidence[:60]}",
+                                   reason="condition_fired")
                     continue
                 if mode != "reply":
                     if self._tool_reply_strict():
@@ -1009,6 +1054,9 @@ class AgentBot(WeChatBot):
                     reply = self.call_chat_ai(chat, trigger)
                 self._deliver_reply(chat, reply, trigger=True)
                 logger.info(f"[状态监视] 已回递 -> {chat} ({kind})")
+                self._activity("ok", "状态监视已回递", chat=chat,
+                               summary=f"{kind}：{evidence[:60]}",
+                               reason="condition_fired")
             except Exception as e:
                 logger.error(f"[状态监视] 回递失败 {chat}: {e}")
 
@@ -1063,8 +1111,14 @@ class AgentBot(WeChatBot):
         if user_text:
             self._add_history(chat_name, "user", user_text)
         self._add_history(chat_name, "assistant", text)
-        self._send_voice_reply(chat_name, text, emotion=emotion)
+        ok = self._send_voice_reply(chat_name, text, emotion=emotion)
         self._after_reply_sent(chat_name, text)
+        if ok:
+            self._activity("ok", "已发送语音", chat=chat_name,
+                           summary=text[:80], reason="voice_reply")
+        else:
+            self._activity("issue", "语音未发出，已回退文本", chat=chat_name,
+                           summary=text[:80], reason="voice_fallback")
         return True
 
     def _handle_no_reply(self, chat_name, result, user_text):
@@ -1092,6 +1146,8 @@ class AgentBot(WeChatBot):
                 logger.warning(f"[静默] 标记已读失败: {e}")
         logger.info(f"[静默] {chat_name!r} 模型决定不回复"
                     f"（{str(user_text or '')[:40]!r}）")
+        self._activity("skip", "已读未回复（智能静默）", chat=chat_name,
+                       summary=str(user_text or "")[:80], reason="no_reply")
         return True
 
     def _deliver_reply(self, chat, text, trigger=False):
@@ -1110,12 +1166,18 @@ class AgentBot(WeChatBot):
                     text_fallback=(lambda t: self._send_trigger_reply(t, chat))
                     if trigger else None):
             self._after_reply_sent(chat, text)
+            if not trigger:
+                self._activity("ok", "已发送语音", chat=chat,
+                               summary=text[:80], reason="voice_reply")
             return
         if trigger:
             self._send_trigger_reply(text, chat)
         else:
             self._send_text(text, chat)
         self._after_reply_sent(chat, text)
+        if not trigger:
+            self._activity("ok", "已回复", chat=chat, summary=text[:80],
+                           reason="reply_sent")
 
     def _record_reply_latency(self, t0):
         """记录一次端到端回复耗时（识别到红圈 → 产出回复），供用量页
@@ -1129,6 +1191,19 @@ class AgentBot(WeChatBot):
                          latency_ms=(time.time() - t0) * 1000.0)
         except Exception as e:
             logger.debug(f"[用量] 回复耗时记录失败: {e}")
+
+    # ---------- 运行回执（结构化事件，供前端「运行回执」视图） ----------
+
+    def _activity(self, status, title, chat="", summary="", reason="", **extra):
+        """记一条运行回执（失败静默，绝不影响业务主流程）。"""
+        try:
+            store = getattr(self, "_activity_store", None)
+            if store is None:
+                return
+            store.add(status=status, title=title, chat=chat, summary=summary,
+                      reason=reason, **extra)
+        except Exception:
+            pass
 
     def _exec_set_reminder(self, chat_id, raw_args):
         """set_reminder 工具执行（call_vision_api 工具循环内调用）。
@@ -1442,10 +1517,15 @@ class AgentBot(WeChatBot):
                             f"{getattr(self, 'quiet_hours_start', '00:00')}"
                             f"~{getattr(self, 'quiet_hours_end', '07:00')}"
                             " 回复/主动/追尾/任务回传暂停（触发器照常）")
+                self._activity("skip", "进入全局安静时段",
+                               summary="不点不读红圈，暂停主动/追尾/回传（触发器照常）",
+                               reason="quiet_hours")
             return
         if getattr(self, "_quiet_logged", False):
             self._quiet_logged = False
             logger.info("[安静时段] 结束，恢复消息回复")
+            self._activity("info", "安静时段结束",
+                           summary="恢复消息回复", reason="quiet_hours_end")
         # 追尾评估到期消费（主循环节点——发送切会话，窗口互斥纪律同触发器）
         if getattr(self, "_followup_pending", None):
             self._drain_followups()
@@ -1516,6 +1596,16 @@ class AgentBot(WeChatBot):
                             logger.warning(f"[预算] 标记已读失败: {e}")
                     logger.info(f"[预算] 今日估算消费已达上限，跳过 {key} 的处理"
                                 "（红圈已清，明天自动恢复）")
+                    noted = getattr(self, "_act_budget_noted", None)
+                    if noted is None:
+                        noted = self._act_budget_noted = set()
+                    bk = (time.strftime("%Y-%m-%d"), key)
+                    if bk not in noted:
+                        noted.add(bk)
+                        self._activity("skip", "今日预算已用尽，已跳过",
+                                       chat=str(key),
+                                       summary="红圈已清，明天自动恢复模型调用",
+                                       reason="budget_exhausted")
                     continue
                 logger.info(f"🔔 发现新消息（未读条目 {key}）"
                             f"{'，会话名由标题区给出' if switched else ''}")
@@ -1806,6 +1896,8 @@ class AgentBot(WeChatBot):
         if not self._send_trigger_reply(t, chat):
             return False
         logger.info(f"[追尾] -> {chat}: {t[:40]}")
+        self._activity("ok", "主动追尾已发送", chat=chat, summary=t[:80],
+                       reason="followup_sent")
         return True
 
     @staticmethod
@@ -1931,6 +2023,9 @@ class AgentBot(WeChatBot):
         kind = resp.get("kind")
         if kind == "tool_call" and resp.get("name") == "no_reply":
             logger.info(f"[主动] {chat!r} 决定不发（距上次 {gap}）")
+            self._activity("skip", "主动发起：决定不发", chat=chat,
+                           summary=f"距上次聊天 {gap}，模型判断不打扰",
+                           reason="proactive_no_reply")
             return
         if kind == "tool_call" and resp.get("name") == "send_voice":
             if self._handle_send_voice(chat, resp, None):
@@ -1981,6 +2076,8 @@ class AgentBot(WeChatBot):
         self._proactive_sched.mark_sent(chat)
         self._clear_group_cursor(chat)
         logger.info(f"[主动] -> {chat}: {text[:40]}")
+        self._activity("ok", "主动发起已发送", chat=chat, summary=text[:80],
+                       reason="proactive_sent")
 
     def _after_reply_sent(self, chat, text):
         """模型回复完整发出后的收尾钩子：状态层定量评估（异步小调用）+
@@ -2125,6 +2222,9 @@ class AgentBot(WeChatBot):
             window_msgs = [m for m in window_msgs if at_tag in m.content]
             if not window_msgs:
                 logger.info(f"[跳过] {chat_name} 群聊消息未 {at_tag}")
+                self._activity("skip", "群聊未 @，已静默", chat=chat_name,
+                               summary="仅 @ 模式不回复；已点击输入框标记已读",
+                               reason="group_not_mentioned")
                 # 无 @ 跳过回复 = 全程零点击，而微信只在会话获得交互时标记
                 # 已读——红圈原样滞留 → 8s 退避后无限循环重处理（其余流程
                 # 发回复时点输入框顺带清圈）。点一次输入框标记已读防循环
@@ -2239,6 +2339,9 @@ class AgentBot(WeChatBot):
                     return True
                 # 失败必须回一句：发送点输入框顺带清红圈，防滞留循环
                 self._send_text("图片识别失败了，可能是什么地方出了问题呀～", chat_name)
+                self._activity("issue", "图片消息识别失败", chat=chat_name,
+                               summary="已发送兜底提示：图片识别失败了",
+                               reason="image_fail")
                 return True
             if text_content:
                 # 纯文字（含引用文字）→ 任务判断 + 聊天；引用图片捕获件随调
@@ -2257,6 +2360,9 @@ class AgentBot(WeChatBot):
                 if self._process_emoji_blocks(chat_name, blocks):
                     return True
                 self._send_text("这条小鱼没看清楚呀，再发一次好不好", chat_name)
+                self._activity("issue", "小表情识别失败", chat=chat_name,
+                               summary="已发送兜底提示",
+                               reason="emoji_fail")
                 return True
             return False
         finally:
@@ -2519,6 +2625,18 @@ class AgentBot(WeChatBot):
         self._pending_placeholders.pop(chat, None)
         if last_text:
             self._after_reply_sent(chat, last_text)
+        marks = []
+        for a in actions:
+            t = a.get("type")
+            if t == "sticker":
+                marks.append("[表情包]")
+            elif t == "image":
+                marks.append("[图片]")
+            elif t == "file":
+                marks.append("[文件]")
+        summary = (last_text or " ".join(marks) or "已通过工具发送")[:80]
+        self._activity("ok", "已回复", chat=chat, summary=summary,
+                       reason="tool_reply")
         return True
 
     @staticmethod
@@ -2780,6 +2898,9 @@ class AgentBot(WeChatBot):
             file_path = self._find_file_by_display_name(clean_name)
         if not file_path:
             self._send_text("文件下载失败，请重试～", chat_name)
+            self._activity("issue", "文件未找到，已回复重试提示",
+                           chat=chat_name, summary=clean_name[:80],
+                           reason="file_missing")
             return True
         filename = os.path.basename(file_path)
         if text_content:
@@ -2794,6 +2915,8 @@ class AgentBot(WeChatBot):
             "filename": filename,
         }
         self._send_text("文件已收到～请告诉我需要怎么处理呢？", chat_name)
+        self._activity("info", "收到文件，等待处理指令", chat=chat_name,
+                       summary=filename[:80], reason="file_received")
         return True
 
     def _handle_image_with_text(self, chat_name, sender, text_content,

@@ -169,6 +169,16 @@ def _make_tray(ctx: WebContext, bridge: BridgeApi):
         except Exception:
             _tray_log("toggle FAILED:\n" + traceback.format_exc())
 
+    def pause_for(minutes):
+        def _do(icon=None, item=None):
+            try:
+                ctx.engine.pause(minutes)
+                refresh_icon()
+                _tray_log(f"pause {minutes}m: ok")
+            except Exception:
+                _tray_log("pause_for FAILED:\n" + traceback.format_exc())
+        return _do
+
     def quit_app(icon=None, item=None):
         try:
             bridge.quit_app()
@@ -180,6 +190,11 @@ def _make_tray(ctx: WebContext, bridge: BridgeApi):
         pystray.MenuItem("打开控制面板", show_window, default=True),
         pystray.MenuItem(lambda item: "恢复回复" if paused() else "暂停回复",
                          toggle_pause),
+        pystray.MenuItem("暂停一会", pystray.Menu(
+            pystray.MenuItem("15 分钟", pause_for(15)),
+            pystray.MenuItem("30 分钟", pause_for(30)),
+            pystray.MenuItem("60 分钟", pause_for(60)),
+        )),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("退出小漓", quit_app),
     )

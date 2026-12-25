@@ -38,7 +38,7 @@ from typing import Any, Iterator
 
 from PIL import Image
 
-from . import BackendConfigError, BackendUnavailableError
+from . import BackendConfigError, BackendUnavailableError, win_input
 from .models import MessageType, WeChatMessage
 from .visual_win32 import (
     capture_window, default_right_half_rect, dwm, ensure_window_visible,
@@ -507,6 +507,10 @@ class VisualBackend:
         self._last_shot: Image.Image | None = None
         self._poll_region = poll_region
         self._closed = False
+        # 最小化让权（True = 不自动恢复窗口，暂停监听等用户恢复；由 bot 按配置启用）
+        self.wechat_minimize_yield = False
+        self._yield_reason = None
+        self._activity_path = None
         self._session_coords: dict[str, tuple[int, int]] = {}  # 会话名 → 屏幕中心点
         self._current_chat: str | None = None  # 当前选中的会话（微信 toggle 行为：已选中再点会取消）
         self._current_title: str | None = None  # 当前会话标题（read_title 权威名称）
@@ -708,7 +712,7 @@ class VisualBackend:
         # 随档位 = 标定 × k，三区域与判据口径同源）；位置由用户自由摆放，
         # 只在（部分）移出屏幕导致点击失效时拉回可见范围。这里先对齐一次，
         # 之后每轮消息监听与每次分析入口复查（enforce_window_geometry）。
-        self._ensure_not_iconic()
+        self._ensure_not_iconic(force_restore=True)
         self.enforce_window_geometry(force=True)
         shot = capture_window(hwnd)
         if shot is None:
@@ -754,18 +758,44 @@ class VisualBackend:
 
     # ---- 协议：会话 ----
 
-    def _ensure_not_iconic(self) -> bool:
+    def _log_yield_activity(self, status, title, summary):
+        try:
+            from xiaoli_app.activity_store import ActivityStore
+            ActivityStore(getattr(self, "_activity_path", None)).add(
+                status=status, title=title, summary=summary,
+                reason="minimize_yield")
+        except Exception:
+            pass
+
+    def _ensure_not_iconic(self, force_restore: bool = False) -> bool:
         """最小化哨兵：微信最小化后 GetWindowRect 返回任务栏占位矩形，
         PrintWindow 只能产出 ~276x45 的垃圾小图，红圈检测恒 0——静默漏
-        消息（真机实测：不报错、不返回 None，就是看不见）。发现即
-        SW_RESTORE 恢复并告警。返回是否刚执行了恢复。"""
+        消息（真机实测：不报错、不返回 None，就是看不见）。
+
+        wechat_minimize_yield=True 且非 force_restore（连接阶段强制恢复以便
+        截图）→ 让权模式：不拉回窗口，记 _yield_reason 并返回 True（调用方
+        跳过本轮），用户手动恢复窗口后自动清除并继续。
+        旧行为（默认 False）→ SW_RESTORE 恢复并告警。返回是否处于最小化态。"""
         if self._hwnd is None:
             return False
         try:
             if not u32.IsIconic(self._hwnd):
+                if getattr(self, "_yield_reason", None):
+                    self._yield_reason = None
+                    logger.info("[让权] 微信窗口已恢复，继续监听")
+                    self._log_yield_activity("info", "微信窗口已恢复",
+                                             "继续监听消息")
                 return False
         except Exception:
             return False
+        if getattr(self, "wechat_minimize_yield", False) and not force_restore:
+            if getattr(self, "_yield_reason", None) != "minimized":
+                self._yield_reason = "minimized"
+                logger.info("[让权] 微信窗口被最小化——不自动恢复窗口，暂停监听等待你恢复")
+                self._log_yield_activity(
+                    "skip", "微信窗口被最小化，已让权",
+                    "不自动拉起窗口；恢复微信窗口后自动继续监听")
+            return True
         u32.ShowWindow(self._hwnd, 9)  # SW_RESTORE
         time.sleep(0.3)
         logger.warning("[哨兵] 微信窗口被最小化，已自动恢复——最小化期间无法监听消息，请勿最小化微信")
@@ -1044,6 +1074,11 @@ class VisualBackend:
             logger.debug(f"[未读] 红圈屏幕 ({bcx},{bcy}) → 条目（名字稍后由标题区给出）")
             yield (bcx, bcy)
 
+    def _click(self, x: int, y: int) -> bool:
+        """统一鼠标点击入口（屏幕坐标）：定向投递到微信主窗口，防误点覆盖
+        在微信上的通知/弹窗。坐标、等待、复验等既有流程不变，见 win_input。"""
+        return win_input.click_wechat(self._hwnd, x, y)
+
     def _click_badge_row(self, bcx: int, bcy: int) -> bool:
         """点击红圈所在条目行，并**用像素复验选中已转移**（全程零 OCR）。
 
@@ -1052,9 +1087,8 @@ class VisualBackend:
         选中条目。复验不过 = 点击落空 → 返回 False，调用方放弃该条目。
         """
         try:
-            import pyautogui
             self._foreground()  # 点击依赖前台，先置前微信窗口
-            pyautogui.click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
+            self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
             time.sleep(0.6)     # 等列表选中态与消息区刷新
         except Exception as e:
             logger.warning(f"[未读] 红圈 ({bcx},{bcy}) 点击失败: {e}")
@@ -1075,9 +1109,8 @@ class VisualBackend:
         点击后当前会话切换，顶部标题区（x 居中、y 偏上）即会话名。
         """
         try:
-            import pyautogui
             self._foreground()  # 点击依赖前台，先置前微信窗口
-            pyautogui.click(bcx + 45, bcy)
+            self._click(bcx + 45, bcy)
             time.sleep(0.6)
         except Exception as e:
             logger.warning(f"[锚定] 点击失败: {e}")
@@ -1247,10 +1280,9 @@ class VisualBackend:
             logger.warning(f"[切换] 未找到会话 {chat!r} 的坐标")
             return False
         try:
-            import pyautogui
             self._foreground()  # 点击依赖前台，先置前微信窗口
             logger.info(f"[切换] 点击会话 {chat!r} @({coord[0]},{coord[1]}) force={force} _current_chat={self._current_chat!r}")
-            pyautogui.click(coord[0], coord[1])
+            self._click(coord[0], coord[1])
             time.sleep(0.5)  # 等待消息区刷新
             # 点击后复验（标题是权威信号）：标题非空却不是目标会话 = 定位
             # 落空（真机：群聊预览行冒充会话名，点进了「某群聊」）。
@@ -1652,7 +1684,7 @@ class VisualBackend:
             cx = rect[0] + rect[2] // 2
             cy = rect[1] + rect[3] // 2
             self._foreground()  # 点击/键盘输入依赖前台，先置前微信窗口
-            pyautogui.click(cx, cy)
+            self._click(cx, cy)
             time.sleep(0.3)
             # 中文发送必须走剪贴板粘贴：typewrite 逐键模拟对非 ASCII 字符
             # 无法映射键位，按键序列被中文输入法拦截成"（）"（真机实测）
@@ -1724,8 +1756,7 @@ class VisualBackend:
             if not rect:
                 logger.warning("[语音] 无法定位输入框，中止")
                 return False
-            import pyautogui
-            pyautogui.click(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+            self._click(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
             time.sleep(0.5)
             if not alt_down(right=True):
                 logger.warning("[语音] SendInput 右 Alt 按下失败，中止")
@@ -1753,7 +1784,6 @@ class VisualBackend:
         其余流程发送回复时点输入框顺带清圈，唯独该流程没有——点一次输入框
         补上（聚焦交互即标记已读，且不会像点会话行那样 toggle 取消选中）。"""
         try:
-            import pyautogui
             rect = self._input_box_rect()
             if rect is None:
                 logger.warning("[已读] 无法定位输入框，红圈可能滞留")
@@ -1761,7 +1791,7 @@ class VisualBackend:
             cx = rect[0] + rect[2] // 2
             cy = rect[1] + rect[3] // 2
             self._foreground()  # 点击依赖前台，先置前微信窗口
-            pyautogui.click(cx, cy)
+            self._click(cx, cy)
             time.sleep(0.3)
             logger.info("[已读] 已点击输入框标记当前会话已读")
             return True

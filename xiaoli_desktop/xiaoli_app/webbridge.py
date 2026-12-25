@@ -184,7 +184,7 @@ _ALLOWED_KEYS = {
     "voice_mode", "tts_endpoint", "tts_timeout_seconds", "voice_max_seconds",
     "voice_profiles", "active_voice_profile_id",
     "chat_feature_overrides", "first_prompt_path", "bot_nickname",
-    "start_paused",
+    "start_paused", "wechat_minimize_yield",
     "no_reply_enabled", "global_memory_enabled", "shared_pool_enabled",
     "persona_state_enabled", "tool_reply_mode", "tool_reply_retry",
     "media_wait_mode", "media_wait_seconds", "media_wait_quiet_seconds",
@@ -230,6 +230,7 @@ _BOT_HOT_KEYS = {
     # 3.6.0：与 _ALLOWED_KEYS 同步（save_config 热写 bot 同名属性）
     "relationship_enabled",
     "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
+    "wechat_minimize_yield",
     "ext_tools_enabled",
     "proactive_enabled", "proactive_interval_min", "proactive_interval_max",
     "proactive_idle_minutes", "proactive_cooldown_minutes",
@@ -337,6 +338,8 @@ class BridgeApi:
         self._win = None            # pywebview Window（启动后挂入）
         self._tray = None           # pystray Icon（入口挂入，用于托盘气泡）
         self._log_offset = 0        # bot_run.log 增量 tail 位移（字节）
+        self._act_offset = 0        # activity.jsonl 增量 tail 位移（字节）
+        self._act_buf = b""         # activity tail 未成行的残留字节
         self._img_cache: dict = {}  # (path, kind) -> (mtime, size, dataURI)
         self._stop = threading.Event()
         self._installing = False
@@ -522,6 +525,12 @@ class BridgeApi:
                 payload = {"state": eng.state, "error": eng.error}
                 bot = getattr(eng, "bot", None)
                 payload["paused"] = (bool(bot.paused) is True) if bot else None
+                payload["paused_until"] = getattr(eng, "paused_until", None)
+                try:
+                    wx = getattr(bot, "wx", None) if bot is not None else None
+                    payload["yield_reason"] = getattr(wx, "_yield_reason", None)
+                except Exception:
+                    payload["yield_reason"] = None
                 if eng.state == "initialized" and prev_state != "initialized" \
                         and not getattr(self, "_auto_prompted", False):
                     self._auto_prompted = True
@@ -538,6 +547,12 @@ class BridgeApi:
                     lines = self._tail_log_lines()
                     if lines:
                         payload["log"] = lines
+                except Exception:
+                    pass
+                try:
+                    acts = self._tail_activity()
+                    if acts:
+                        self.push("activity", {"items": acts})
                 except Exception:
                     pass
                 self.push("tick", payload)
@@ -576,6 +591,59 @@ class BridgeApi:
             lines = []
         return {"ok": True, "lines": lines}
 
+    # ---------- 运行回执（结构化事件，和原始日志互补） ----------
+
+    def _tail_activity(self) -> list:
+        """按字节位移读 activity.jsonl 新增行（处理半行缓冲/清空回卷）。"""
+        from xiaoli_app.activity_store import default_activity_path
+        p = default_activity_path()
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            return []
+        if size < self._act_offset:      # 文件被清空/裁剪 → 从头读
+            self._act_offset = 0
+            self._act_buf = b""
+        if size == self._act_offset:
+            return []
+        with open(p, "rb") as f:
+            f.seek(self._act_offset)
+            chunk = f.read()
+        self._act_offset += len(chunk)
+        lines = (self._act_buf + chunk).split(b"\n")
+        self._act_buf = lines.pop() if lines else b""
+        items = []
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(rec, dict):
+                items.append(rec)
+        return items[-200:]
+
+    @_safe
+    def activity_list(self, limit: int = 200, issue_only: bool = False) -> dict:
+        from xiaoli_app.activity_store import ActivityStore
+        try:
+            lim = max(1, min(500, int(limit or 200)))
+        except (TypeError, ValueError):
+            lim = 200
+        return {"ok": True,
+                "rows": ActivityStore().recent(limit=lim,
+                                               issue_only=bool(issue_only))}
+
+    @_safe
+    def activity_clear(self) -> dict:
+        from xiaoli_app.activity_store import ActivityStore
+        ActivityStore().clear()
+        self._act_offset = 0
+        self._act_buf = b""
+        return {"ok": True}
+
     # ---------- 状态与引擎 ----------
 
     @_safe
@@ -586,25 +654,29 @@ class BridgeApi:
         return {"ok": True, "state": eng.state, "error": eng.error,
                 "bot_ready": bot is not None,
                 "paused": (bool(bot.paused) is True) if bot else None,
+                "paused_until": getattr(eng, "paused_until", None),
+                "yield_reason": getattr(getattr(bot, "wx", None),
+                                        "_yield_reason", None) if bot else None,
                 "version": APP_VERSION,
                 "trigger_active": count_active_triggers(items)}
 
     @_safe
-    def engine_action(self, action: str) -> dict:
+    def engine_action(self, action: str, minutes=None) -> dict:
         eng = self.ctx.engine
         if action == "initialize":
             ok = eng.initialize()
         elif action == "start":
             ok = eng.start_bot()
         elif action == "pause":
-            eng.pause()
+            eng.pause(minutes)
             ok = True
         elif action == "resume":
             eng.resume()
             ok = True
         else:
             return {"ok": False, "error": f"未知操作: {action}"}
-        return {"ok": bool(ok), "state": eng.state}
+        return {"ok": bool(ok), "state": eng.state,
+                "paused_until": getattr(eng, "paused_until", None)}
 
     @_safe
     def engine_error_detail(self) -> dict:
@@ -727,6 +799,7 @@ class BridgeApi:
             "first_prompt_path": cfg.get("first_prompt_path", ""),
             "bot_nickname": cfg.get("bot_nickname", "小漓"),
             "start_paused": cfg.get("start_paused", True),
+            "wechat_minimize_yield": cfg.get("wechat_minimize_yield", True),
             "web_search_enabled": cfg.get("web_search_enabled", True),
             "web_search_backend": cfg.get("web_search_backend", "local"),
             "task_enabled": cfg.get("task_enabled", False),
@@ -839,6 +912,11 @@ class BridgeApi:
             if "chat_feature_overrides" in applied:
                 bot.chat_feature_overrides = patch["chat_feature_overrides"]
                 hot.append("chat_feature_overrides")
+            if "wechat_minimize_yield" in applied:
+                wx = getattr(bot, "wx", None)
+                if wx is not None:
+                    wx.wechat_minimize_yield = bool(
+                        patch["wechat_minimize_yield"])
         # 远程面板三键有任一变更 → 按新配置启停/重启服务（token 不经 patch）
         if {"remote_enabled", "remote_lan", "remote_port"} & set(applied):
             self.sync_remote_server()
@@ -2117,6 +2195,65 @@ class BridgeApi:
                     logger.debug(f"[诊断] 窗口截图失败: {e}")
         logger.info(f"[诊断] 诊断包已导出: {path}")
         return {"ok": True, "path": path}
+
+    # ---------- 完整备份 / 恢复 ----------
+
+    @_safe
+    def backup_export(self) -> dict:
+        """一键导出完整备份到应用目录 backups/，返回路径（界面 toast + 打开文件夹）。"""
+        from xiaoli_app import backup_store
+        base = app_base_dir()
+        bdir = os.path.join(base, "backups")
+        os.makedirs(bdir, exist_ok=True)
+        dest = os.path.join(bdir, time.strftime("小漓备份_%Y%m%d_%H%M%S.zip"))
+        res = backup_store.export_backup(
+            base, config_store.default_data_dir(), dest,
+            app_version=APP_VERSION)
+        if res.get("ok"):
+            logger.info(f"[备份] 完整备份已导出: {dest}（{res.get('count')} 个文件）")
+        return res
+
+    @_safe
+    def backup_pick_restore(self) -> dict:
+        """选择备份文件并校验清单，返回摘要供前端确认（不执行恢复）。"""
+        if self._win is None:
+            return {"ok": False, "error": "窗口未就绪"}
+        import webview
+        from xiaoli_app import backup_store
+        res = self._win.create_file_dialog(
+            webview.OPEN_DIALOG, allow_multiple=False,
+            file_types=("小漓备份 (*.zip)", "所有文件 (*.*)"))
+        p = res[0] if isinstance(res, (list, tuple)) and res else (
+            res if isinstance(res, str) and res else None)
+        if not p:
+            return {"ok": True, "canceled": True, "path": None}
+        return backup_store.inspect_backup(p)
+
+    @_safe
+    def backup_restore(self, path: str) -> dict:
+        """执行恢复：校验 → 停引擎 → 自动备份当前数据 → 原子覆盖 → 提示重启。"""
+        from xiaoli_app import backup_store
+        path = str(path or "").strip()
+        if not path:
+            return {"ok": False, "error": "缺少备份文件路径"}
+        pre = backup_store.inspect_backup(path)
+        if not pre.get("ok"):
+            return pre
+        eng = self.ctx.engine
+        try:
+            stopped = bool(eng.stop(timeout=10))
+        except Exception as e:
+            stopped = False
+            logger.error(f"[备份] 停止引擎异常: {e}")
+        if not stopped:
+            return {"ok": False, "error": "引擎未能停止，已中止恢复（请稍后重试）"}
+        res = backup_store.restore_backup(
+            path, app_base_dir(), config_store.default_data_dir(),
+            app_version=APP_VERSION)
+        if res.get("ok"):
+            logger.info(f"[备份] 已从备份恢复 {res.get('restored')} 个文件，"
+                        f"自动备份: {res.get('auto_backup')}")
+        return res
 
     @_safe
     def reveal_path(self, path: str) -> dict:

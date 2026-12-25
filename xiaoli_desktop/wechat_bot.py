@@ -461,6 +461,13 @@ class WeChatBot(MediaCaptureMixin):
         # 用户当前状态，坐标换算一律读实时 rect。
         self.paused = cfg.get("start_paused", True)
         self.memory_file = cfg.get("memory_file", "memory.json")
+        # 运行回执存储（与 WebBridge 读取端同一路径解析：打包态 = exe 目录；
+        # 失败不影响启动）
+        try:
+            from xiaoli_app.activity_store import ActivityStore
+            self._activity_store = ActivityStore()
+        except Exception:
+            self._activity_store = None
         # 长记忆（v2）配置：recent 只保留 memory_keep_recent 条，溢出消息
         # append 进 memory_deep/<聊天>.jsonl 永不删除（深层记忆，recall_memory
         # 工具按需检索）；压缩 = 每攒满 memory_compress_batch 条深层消息调
@@ -516,6 +523,9 @@ class WeChatBot(MediaCaptureMixin):
             cfg.get("quiet_hours_start", "00:00") or "00:00")
         self.quiet_hours_end = str(
             cfg.get("quiet_hours_end", "07:00") or "07:00")
+        # 微信最小化让权（默认开）：最小化不自动拉起窗口，暂停监听等用户恢复
+        self.wechat_minimize_yield = bool(
+            cfg.get("wechat_minimize_yield", True))
         # 图片/文件发送（默认关）：开启时注入 send_image/send_file 工具。
         # 画图走用户自配的 OpenAI images 兼容端点（画图接口化，对齐语音的
         # 音源接口化——端点/模型为空 = 能力不齐，执行时回执告知）。
@@ -1260,6 +1270,15 @@ class WeChatBot(MediaCaptureMixin):
                 raise RuntimeError("微信连接已取消")
             try:
                 self.wx = create_backend("auto")
+                if hasattr(self.wx, "wechat_minimize_yield"):
+                    self.wx.wechat_minimize_yield = bool(
+                        getattr(self, "wechat_minimize_yield", True))
+                _ast = getattr(self, "_activity_store", None)
+                if _ast is not None:
+                    try:
+                        self.wx._activity_path = _ast.path
+                    except Exception:
+                        pass
                 logger.info("[窗口] 逻辑尺寸钉在标定值（物理尺寸随显示缩放档位"
                             "换算）；位置由你摆放，只在窗口移出屏幕时拉回可见范围")
                 logger.info(f"✅ 微信连接成功（后端: {self.wx.name}）")

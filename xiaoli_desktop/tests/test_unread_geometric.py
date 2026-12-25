@@ -75,8 +75,8 @@ class TestUnreadZeroOcr(unittest.TestCase):
                                return_value=list(world.badges)), \
                 mock.patch.object(vb_mod, "ocr_image") as ocr, \
                 mock.patch.object(vb_mod, "u32"), \
-                mock.patch("pyautogui.click",
-                           side_effect=lambda x, y: world.click(x, y)), \
+                mock.patch.object(VisualBackend, "_click",
+                                  new=lambda self_, x, y: world.click(x, y)), \
                 mock.patch("time.sleep"), \
                 mock.patch.object(VisualBackend, "read_title",
                                   side_effect=lambda foreground=False:

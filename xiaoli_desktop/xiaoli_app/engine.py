@@ -60,6 +60,9 @@ class EngineThread(threading.Thread):
         self.bot = None          # 子线程内创建；仅用于 UI 检查状态
         self.state = "idle"      # idle|initializing|initialized|running|paused|error|stopped
         self.error = None        # 初始化失败信息
+        self.paused_until = None  # 定时暂停到期时间戳（None = 未定时）
+        self._pause_token = 0
+        self._resume_timer = None
 
     # ---------- 线程主体：指令循环 ----------
 
@@ -128,18 +131,58 @@ class EngineThread(threading.Thread):
                 return False
             self.bot.paused = False
             self._run_request.set()
+            self._cancel_pause_timer_locked()
         self._set_state("running")
         return True
 
-    def pause(self):
+    def _cancel_pause_timer_locked(self):
+        """作废尚未到期的定时暂停（自增 token 使旧 Timer 回调失效）。"""
+        self._pause_token += 1
+        self.paused_until = None
+        t = self._resume_timer
+        self._resume_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _auto_resume(self, token):
+        """定时暂停到期：仍属同一次暂停且状态未变才自动恢复。"""
+        with self._lock:
+            if token != self._pause_token or self.state != "paused":
+                return
+        self.resume()
+
+    def pause(self, minutes=None):
+        """暂停主循环。minutes 给定时为定时暂停（到期自动恢复）；不给/<=0 =
+        无限期暂停（旧行为）。手动恢复或再次暂停都会作废旧定时。"""
         with self._lock:
             if self.bot is not None:
                 self.bot.paused = True
             self._run_request.clear()
+            self._cancel_pause_timer_locked()
+            until = None
+            if minutes is not None:
+                try:
+                    m = float(minutes)
+                except (TypeError, ValueError):
+                    m = 0.0
+                if m > 0:
+                    until = time.time() + m * 60.0
+            self.paused_until = until
+            if until is not None:
+                token = self._pause_token
+                t = threading.Timer(max(0.05, until - time.time()),
+                                    self._auto_resume, args=(token,))
+                t.daemon = True
+                self._resume_timer = t
+                t.start()
         self._set_state("paused")
 
     def resume(self):
         with self._lock:
+            self._cancel_pause_timer_locked()
             if self.bot is not None:
                 self.bot.paused = False
             self._run_request.set()
@@ -147,6 +190,8 @@ class EngineThread(threading.Thread):
 
     def stop(self, timeout=10):
         """请求停止并等待线程退出。返回是否已退出。"""
+        with self._lock:
+            self._cancel_pause_timer_locked()
         self._stop_evt.set()
         if self.is_alive():
             self.join(timeout)

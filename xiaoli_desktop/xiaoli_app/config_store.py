@@ -232,6 +232,9 @@ AI_DEFAULTS = {
     "segment_jitter_min": 1.5,
     "segment_jitter_max": 3.0,
     "start_paused": True,
+    # 微信被最小化时的处理：True（默认）= 让权——不自动拉起窗口，暂停监听等
+    # 用户手动恢复后自动继续；False = 旧行为（哨兵自动恢复窗口）。
+    "wechat_minimize_yield": True,
     # 微信窗口尺寸/画面标定两项用户设置已撤回：程序既不移动也不调整微信
     # 窗口，三区域恒用内置标定常量（见 wx_backend.visual_regions）。旧配置
     # 里的 wechat_window_size / wechat_window_rect 在加载时静默丢弃。
