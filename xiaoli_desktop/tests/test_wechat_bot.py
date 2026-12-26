@@ -1923,5 +1923,36 @@ class TestChatCardOverrides(unittest.TestCase):
             self.assertEqual(captured["system"], "GLOBAL")
 
 
+class TestStaleUnreadCleanup(unittest.TestCase):
+    """窗口空但红圈滞留（后台回复未同步已读/切缩放后红圈重现）：清圈防死循环。"""
+
+    def test_empty_window_unread_is_cleared(self):
+        from xiaoli_bot import AgentBot
+
+        calls = []
+
+        class _Wx:
+            def analyze_window(self, chat, skip_bot=0, assume_switched=False):
+                return {"has_other": False, "has_text": False, "has_media": False}
+
+            def mark_session_read(self):
+                calls.append(1)
+
+        bot = AgentBot.__new__(AgentBot)
+        bot.nickname = "小漓"
+        bot._pending_placeholders = {}
+        bot.wx = _Wx()
+        self.assertFalse(bot._handle_unread_session((100, 200), switched=True))
+        self.assertEqual(calls, [1],
+                         "红圈还在但窗口空 → 点输入框标记已读，防滞留循环")
+
+    def test_clear_stale_unread_tolerates_missing_backend(self):
+        from xiaoli_bot import AgentBot
+
+        bot = AgentBot.__new__(AgentBot)
+        bot.wx = object()
+        bot._clear_stale_unread()  # 无 mark_session_read：静默跳过，不抛异常
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -23,6 +23,8 @@ import logging
 import time
 from ctypes import wintypes as wt
 
+from .visual_win32 import per_monitor_dpi_context
+
 logger = logging.getLogger("xiaoli")
 
 _u32 = ctypes.windll.user32
@@ -67,17 +69,23 @@ _CLICK_GAP_UP = 0.05     # 按下到抬起（与原 pyautogui 单击节拍同级
 
 
 def client_point(hwnd, x, y):
-    """屏幕坐标 → 微信窗口客户区坐标；窗口无效或落点不在客户区内返回 None。"""
+    """屏幕坐标 → 微信窗口客户区坐标；窗口无效或落点不在客户区内返回 None。
+
+    ScreenToClient/GetClientRect 在 per-monitor v2 线程上下文里查询：调用方
+    传入的是真实物理屏幕坐标（window_rect 同口径），上下文若被进程默认的
+    旧 DPI 虚拟化会换算错位（运行期改缩放后点到别处）。
+    """
     try:
         hwnd_i = int(hwnd or 0)
         if hwnd_i <= 0 or not _u32.IsWindow(hwnd_i):
             return None
-        pt = wt.POINT(int(round(x)), int(round(y)))
-        if not _u32.ScreenToClient(hwnd_i, ctypes.byref(pt)):
-            return None
-        rc = wt.RECT()
-        if not _u32.GetClientRect(hwnd_i, ctypes.byref(rc)):
-            return None
+        with per_monitor_dpi_context():
+            pt = wt.POINT(int(round(x)), int(round(y)))
+            if not _u32.ScreenToClient(hwnd_i, ctypes.byref(pt)):
+                return None
+            rc = wt.RECT()
+            if not _u32.GetClientRect(hwnd_i, ctypes.byref(rc)):
+                return None
         if not (0 <= pt.x < rc.right and 0 <= pt.y < rc.bottom):
             return None
         return pt.x, pt.y
@@ -91,7 +99,8 @@ def point_owned_by(hwnd, x, y) -> bool:
         hwnd_i = int(hwnd or 0)
         if hwnd_i <= 0 or not _u32.IsWindow(hwnd_i):
             return False
-        h = _u32.WindowFromPoint(wt.POINT(int(round(x)), int(round(y))))
+        with per_monitor_dpi_context():
+            h = _u32.WindowFromPoint(wt.POINT(int(round(x)), int(round(y))))
         if not h:
             return False
         root = _u32.GetAncestor(h, GA_ROOT) or h
@@ -145,7 +154,9 @@ def click_wechat(hwnd, x, y) -> bool:
     try:
         import pyautogui
         logger.warning(f"[点击] 定向点击失败，回落系统点击（落点已确认属于微信）: ({x},{y})")
-        pyautogui.click(x, y)
+        # 系统点击同样要在线程 per-monitor v2 上下文里做（物理屏幕坐标口径）
+        with per_monitor_dpi_context():
+            pyautogui.click(x, y)
         return True
     except Exception as e:
         logger.warning(f"[点击] 系统点击兜底失败: {e}")

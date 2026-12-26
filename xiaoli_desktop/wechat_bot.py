@@ -456,9 +456,8 @@ class WeChatBot(MediaCaptureMixin):
                                AI_DEFAULTS["segment_jitter_max"])))
         # 用量统计：每次 LLM 调用终态追加一行 JSONL（埋点在 _post_chat_completions）
         self.usage_store = UsageStore()
-        # 微信窗口：程序既不移动也不调整尺寸（用户自定义尺寸已撤回）——
-        # 三区域是按微信默认窗口布局标定的比例坐标，窗口位置与大小都保持
-        # 用户当前状态，坐标换算一律读实时 rect。
+        # 微信窗口几何由视觉后端强制为工作区右半屏（只钉尺寸；位置由用户
+        # 摆放，只在移出屏幕时拉回可见范围），三区域按逻辑像素 × 缩放换算。
         self.paused = cfg.get("start_paused", True)
         self.memory_file = cfg.get("memory_file", "memory.json")
         # 运行回执存储（与 WebBridge 读取端同一路径解析：打包态 = exe 目录；

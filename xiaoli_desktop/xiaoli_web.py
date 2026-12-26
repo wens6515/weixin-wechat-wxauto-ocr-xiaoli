@@ -21,6 +21,26 @@ import sys
 import threading
 import traceback
 
+# DPI：必须在创建任何窗口之前声明 per-monitor v2。pywebview 的 WinForms 后端
+# 启动时会调 SetProcessDPIAware（system-aware）——进程被钉成 system-aware 后，
+# 运行期用户在 Windows 设置里改显示缩放会让 Win32 坐标按旧系统 DPI 虚拟化
+# （GetWindowRect/PrintWindow 与 monitor_dpi_scale 读到两套坐标系），后台发送/
+# 读取全错位。这里提前声明后 pywebview 的调用成为无害空操作。
+try:
+    _u32 = ctypes.windll.user32
+    _u32.SetProcessDpiAwarenessContext.restype = ctypes.c_void_p
+    _u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    if not _u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 import webview
 
 from xiaoli_app import card_store, config_store, web_search

@@ -707,8 +707,8 @@ class AgentBot(WeChatBot):
         return True
 
     def _send_sticker_file(self, fpath):
-        """表情包/图片发送入口：按 send_mode 分派（background=后台隐藏文件
-        对话框；clipboard=旧剪贴板粘贴）。"""
+        """表情包/图片发送入口：按 send_mode 分派（background=后台剪贴板
+        定向粘贴；clipboard=旧剪贴板粘贴）。"""
         if getattr(self, "send_mode", "background") == "clipboard":
             return self._send_sticker_file_clipboard(fpath)
         return self._send_sticker_file_background(fpath)
@@ -2239,6 +2239,7 @@ class AgentBot(WeChatBot):
             assume_switched=switched)
         if not (win.get("has_other") or win.get("has_text") or win.get("has_media")):
             logger.info(f"[跳过] {chat_name or entry} 窗口空（bot 已回复或无对方消息）")
+            self._clear_stale_unread()
             return False
         # 读窗口内对方新消息（get_messages 内部 read_title 会刷新
         # _current_is_group 为本次会话权威值——群聊判定必须在这之后读取，
@@ -2254,6 +2255,7 @@ class AgentBot(WeChatBot):
                 chat_name, skip_bot=self._pending_placeholders.get(chat_name, 0),
                 assume_switched=switched)
             if not (win.get("has_other") or win.get("has_text") or win.get("has_media")):
+                self._clear_stale_unread()
                 return False
             window_msgs = _window_msgs(win)
         # 会话身份以标题区读取为准（用户定案）：标题解析出的权威名统一用于
@@ -2687,6 +2689,22 @@ class AgentBot(WeChatBot):
             mark_read()
         except Exception as e:
             logger.warning(f"[已读] 标记已读失败: {e}")
+
+    def _clear_stale_unread(self):
+        """红圈还在但窗口空（bot 已回复或无对方消息）：点输入框清圈防滞留。
+
+        典型场景：后台发送回复未触发微信「已读」交互，手机端未读同步回来
+        （或用户手动标未读后已回复），切缩放/重排后红圈重现——窗口里没有
+        新的对方消息可回，红圈每轮被迭代到、每 0.5s 打一条 [未读] 日志并
+        无限退避重试。点一次输入框把当前会话标记已读即可收敛。"""
+        mark_read = getattr(self.wx, "mark_session_read", None)
+        if mark_read is None:
+            return
+        try:
+            mark_read()
+            logger.info("[已读] 窗口空但红圈滞留——已点击输入框标记已读")
+        except Exception as e:
+            logger.warning(f"[已读] 清理滞留红圈失败: {e}")
 
     def _tool_reply_strict(self):
         """是否严格工具化回复（默认严格；未初始化的测试桩按旧行为）。"""

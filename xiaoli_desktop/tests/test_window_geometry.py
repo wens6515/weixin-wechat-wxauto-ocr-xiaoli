@@ -504,5 +504,58 @@ class TestBlockScreenRect(unittest.TestCase):
             self.assertIsNone(b.block_screen_rect(5, 8))  # 区间过小
 
 
+class TestNarrowLayoutGuard(unittest.TestCase):
+    """显示缩放过大 → 半屏窗口逻辑宽过窄（微信折叠窄栏布局）时暂停读取。"""
+
+    def setUp(self):
+        from wx_backend import visual_scale as vs
+        self._vs = vs
+        vs.set_active_scale(vs.CALIB_SCALE)
+        self.addCleanup(vs.set_active_scale, vs.CALIB_SCALE)
+
+    def _enforce(self, b, scale, area=(0, 0, 2560, 1600),
+                 rect=(0, 0, 1280, 1600)):
+        with mock.patch.object(vb, "monitor_work_area", return_value=area), \
+             mock.patch.object(vb, "monitor_dpi_scale", return_value=scale), \
+             mock.patch.object(vb, "window_rect", return_value=rect), \
+             mock.patch.object(vb, "pull_window_into_view",
+                               return_value=(rect[0], rect[1])), \
+             mock.patch.object(vb, "position_window", return_value=True), \
+             mock.patch.object(vb.u32, "IsZoomed", return_value=False), \
+             mock.patch.object(b, "_log_yield_activity"):
+            b.enforce_window_geometry(force=True)
+
+    def test_250pct_2560x1600_guards_and_suspends_refresh(self):
+        """2560x1600@250%：目标 1280 物理 / 2.5 = 512 逻辑 < 540 → 暂停。"""
+        b = _backend(0x1234)
+        self._enforce(b, 250)
+        self.assertTrue(b._layout_unsupported)
+        self.assertEqual(b._layout_key, 250)
+        with mock.patch.object(vb, "capture_window") as cap:
+            self.assertIsNone(b._refresh(force=True))
+        cap.assert_not_called()
+
+    def test_lowering_scale_clears_guard(self):
+        b = _backend(0x1234)
+        self._enforce(b, 250)
+        self.assertTrue(b._layout_unsupported)
+        self._enforce(b, 175)
+        self.assertFalse(b._layout_unsupported)
+        self.assertIsNone(b._layout_key)
+
+    def test_225pct_2560x1600_supported(self):
+        """2560x1600@225%：逻辑宽 569 ≥ 540，仍为两栏压缩布局可读。"""
+        b = _backend(0x1234)
+        self._enforce(b, 225)
+        self.assertFalse(b._layout_unsupported)
+
+    def test_1920x1080_at_175_supported(self):
+        """1920x1080@175%：目标 960 物理 / 1.75 = 549 逻辑 ≥ 540 → 正常。"""
+        b = _backend(0x1234)
+        self._enforce(b, 175, area=(0, 0, 1920, 1080),
+                      rect=(0, 0, 960, 1080))
+        self.assertFalse(b._layout_unsupported)
+
+
 if __name__ == "__main__":
     unittest.main()

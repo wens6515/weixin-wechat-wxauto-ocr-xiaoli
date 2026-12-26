@@ -7,6 +7,7 @@ mock.patch("wx_backend.visual_backend.capture_window") 等打点全部不变
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import logging
@@ -42,16 +43,31 @@ gdi32.CreateCompatibleBitmap.argtypes = [_HANDLE, wt.INT, wt.INT]
 # 尺寸建位图后 PrintWindow 只渲染出窗口上部约 62%（底部 352px 空白），表现为
 # "图形框选/联调截图不是整个微信窗口"。声明 per-monitor aware 后坐标全部为
 # 真实物理像素，截图完整、pyautogui 点击坐标也更准。
-# 注：SetProcessDpiAwareness 必须在进程早期调用（任何窗口/DC 创建前），
-# 失败时降级为 unaware（仅截图不完整，不影响其它逻辑）。此调用幂等。
-try:
-    _SHCORE = ctypes.windll.shcore
-    _SHCORE.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
-except Exception:
+# 注：进程级声明必须在进程早期调用（任何窗口/DC 创建前）。GUI 入口在
+# import webview 之前已声明 per-monitor v2（见 xiaoli_web.py）；那里漏掉或
+# 被更早的框架抢先声明时，这里按 v2 → v1 → system 依次兜底（已声明则返回
+# 失败，不抛异常）。即便全部失败也没关系：几何/截图/输入调用统一跑在
+# per_monitor_dpi_context 线程上下文里（见下），始终拿到真实物理像素。
+def _declare_process_dpi_awareness() -> None:
+    try:
+        u32.SetProcessDpiAwarenessContext.restype = ctypes.c_void_p
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except Exception:
+        pass
     try:
         u32.SetProcessDPIAware()
     except Exception:
         pass
+
+
+_declare_process_dpi_awareness()
 gdi32.SelectObject.restype = _HANDLE
 gdi32.SelectObject.argtypes = [_HANDLE, _HANDLE]
 gdi32.DeleteObject.restype = wt.BOOL
@@ -243,14 +259,17 @@ def find_window_by_title(title: str):
 def window_rect(hwnd) -> tuple[int, int, int, int] | None:
     """返回窗口物理矩形 (left, top, width, height)；失败/零尺寸返回 None。
 
-    与 capture_window 同一 DPI 感知上下文（进程级 SetProcessDpiAwareness），
-    返回真实物理像素，与 pyautogui 屏幕坐标一致。
+    在 per-monitor v2 线程上下文（per_monitor_dpi_context）里查询，返回的
+    永远是当前显示缩放下的真实物理像素——与 capture_window 截图尺寸、
+    monitor_dpi_scale 档位、win_input 客户区坐标同一口径。进程若是旧系统
+    DPI 的 system-aware（运行期改缩放后会被虚拟化 1.75 倍），这里也不受影响。
     """
     if not hwnd:
         return None
     rect = wt.RECT()
-    if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        return None
+    with per_monitor_dpi_context():
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
     w, h = rect.right - rect.left, rect.bottom - rect.top
     if w <= 0 or h <= 0:
         return None
@@ -276,31 +295,51 @@ def default_right_half_rect() -> tuple[int, int, int, int]:
     CYSCREEN 硬算。"""
     l, t, r, b = 0, 0, 0, 0
     ok = False
-    try:
-        wa = wt.RECT()
-        # 0x0030 = SPI_GETWORKAREA（仅主屏；定位只摆主屏右半边，够用）
-        ok = bool(u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0))
-        if ok:
-            l, t, r, b = wa.left, wa.top, wa.right, wa.bottom
-    except Exception:
-        ok = False
-    if not ok or r <= l or b <= t:
-        l, t = 0, 0
-        r, b = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
-    else:
-        # 自动隐藏任务栏仍保留 ~2px「呼出条」（DPI 缩放下放大到数 px），
-        # 工作区与整屏差值在这个量级时视为实际全屏直接打满（用户实测
-        # 仍留一条细缝）；固定任务栏差值远超容差，正常扣减不受影响
-        full_r, full_b = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
-        if 0 < full_r - r <= 12:
-            r = full_r
-        if 0 < full_b - b <= 12:
-            b = full_b
+    with per_monitor_dpi_context():
+        try:
+            wa = wt.RECT()
+            # 0x0030 = SPI_GETWORKAREA（仅主屏；定位只摆主屏右半边，够用）
+            ok = bool(u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0))
+            if ok:
+                l, t, r, b = wa.left, wa.top, wa.right, wa.bottom
+        except Exception:
+            ok = False
+        if not ok or r <= l or b <= t:
+            l, t = 0, 0
+            r, b = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+        else:
+            # 自动隐藏任务栏仍保留 ~2px「呼出条」（DPI 缩放下放大到数 px），
+            # 工作区与整屏差值在这个量级时视为实际全屏直接打满（用户实测
+            # 仍留一条细缝）；固定任务栏差值远超容差，正常扣减不受影响
+            full_r, full_b = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+            if 0 < full_r - r <= 12:
+                r = full_r
+            if 0 < full_b - b <= 12:
+                b = full_b
     x = l + (r - l) // 2
     return (x, t, r - x, max(400, b - t))
 
 
 dwm = ctypes.windll.dwmapi
+
+
+def window_origin(hwnd) -> tuple[int, int]:
+    """窗口左上角屏幕坐标（物理像素）；失败/零尺寸回退 (0, 0)。
+
+    与 window_rect 同一 per-monitor v2 线程上下文口径。回退 (0,0) 保持既有
+    调用方语义（旧代码直接 GetWindowRect 失败时 rect 零值 = 截图坐标与屏幕
+    坐标原点差为 0；测试桩用无效句柄直构后端也依赖这一口径）。
+    """
+    rect = wt.RECT()
+    try:
+        with per_monitor_dpi_context():
+            if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return (0, 0)
+    except Exception:
+        return (0, 0)
+    if rect.right <= rect.left or rect.bottom <= rect.top:
+        return (0, 0)
+    return (rect.left, rect.top)
 
 
 def visible_frame_margins(hwnd):
@@ -310,17 +349,19 @@ def visible_frame_margins(hwnd):
     摆到屏幕右半边 (1280,0,1280,1600)，可见内容会两侧各缩进 ~10px（用户
     实测「右侧有缝隙」；手动拖到打满时系统保证的是可见内容贴边，窗口
     矩形反而伸出屏幕 (1270,0,1300,1610)）。DWMWA_EXTENDED_FRAME_BOUNDS(=9)
-    是可见内容矩形，与 GetWindowRect 的差值即外沿。读取失败返回 None。"""
+    是可见内容矩形，与 GetWindowRect 的差值即外沿。读取失败返回 None。
+    整个查询在 per-monitor v2 线程上下文里做（与 window_rect 同口径）。"""
     if not hwnd:
         return None
     try:
-        bounds = wt.RECT()
-        if dwm.DwmGetWindowAttribute(
-                hwnd, 9, ctypes.byref(bounds), ctypes.sizeof(bounds)) != 0:
-            return None
-        gr = wt.RECT()
-        if not u32.GetWindowRect(hwnd, ctypes.byref(gr)):
-            return None
+        with per_monitor_dpi_context():
+            bounds = wt.RECT()
+            if dwm.DwmGetWindowAttribute(
+                    hwnd, 9, ctypes.byref(bounds), ctypes.sizeof(bounds)) != 0:
+                return None
+            gr = wt.RECT()
+            if not u32.GetWindowRect(hwnd, ctypes.byref(gr)):
+                return None
         return (bounds.left - gr.left, bounds.top - gr.top,
                 gr.right - bounds.right, gr.bottom - bounds.bottom)
     except Exception:
@@ -344,8 +385,9 @@ def position_window(hwnd, x: int, y: int, w: int, h: int) -> bool:
     if not hwnd:
         return False
     try:
-        return bool(u32.SetWindowPos(
-            hwnd, 0, int(x), int(y), int(w), int(h), 0x0004 | 0x0010))
+        with per_monitor_dpi_context():
+            return bool(u32.SetWindowPos(
+                hwnd, 0, int(x), int(y), int(w), int(h), 0x0004 | 0x0010))
     except Exception:
         return False
 
@@ -398,12 +440,13 @@ def _work_area_from_handle(hmon) -> tuple[int, int, int, int] | None:
     if not hmon:
         return None
     try:
-        mi = _monitor_info_type()()
-        mi.cbSize = ctypes.sizeof(mi)
-        if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-            return None
-        rc = mi.rcWork
-        return (rc.left, rc.top, rc.right, rc.bottom)
+        with per_monitor_dpi_context():
+            mi = _monitor_info_type()()
+            mi.cbSize = ctypes.sizeof(mi)
+            if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return None
+            rc = mi.rcWork
+            return (rc.left, rc.top, rc.right, rc.bottom)
     except Exception:
         return None
 
@@ -448,19 +491,43 @@ def _dpi_to_scale_pct(dpi: int) -> int:
 _PMV2_CONTEXT = ctypes.c_void_p(-4)
 
 
-def _with_per_monitor_dpi(fn):
-    """在 per-monitor v2 线程上下文里执行 fn()，结束恢复原上下文。"""
+@contextlib.contextmanager
+def per_monitor_dpi_context():
+    """临时把当前**线程**切到 per-monitor v2 DPI 上下文（退出恢复原上下文）。
+
+    为什么需要线程级切换：进程级 DPI 感知一旦被更早创建的窗口/框架
+    （如 pywebview 启动时的 SetProcessDPIAware）钉成 system-aware，运行期
+    用户在 Windows 设置里改显示缩放后，进程会被按旧系统 DPI 虚拟化——
+    物理 960x1080 的微信窗口被 GetWindowRect/PrintWindow 读成 1680x1890，
+    而 monitor_dpi_scale（本来就在本上下文里查询）读到的却是真实 100%，
+    两套坐标系混用 → 区域换算、头像/红圈判据、点击坐标全错位。
+    所有几何查询/截图/定位/命中测试统一包在本上下文里，永远拿真实物理像素。
+    API 不可用（老系统）或设置失败时按原上下文执行（fail-open，不抛异常）。
+    """
+    old = None
     try:
         u32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
         u32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         old = u32.SetThreadDpiAwarenessContext(_PMV2_CONTEXT)
-        if not old:
-            return fn()
-        try:
-            return fn()
-        finally:
-            u32.SetThreadDpiAwarenessContext(old)
     except Exception:
+        old = None
+    try:
+        yield
+    finally:
+        if old:
+            try:
+                u32.SetThreadDpiAwarenessContext(old)
+            except Exception:
+                pass
+
+
+def _with_per_monitor_dpi(fn):
+    """在 per-monitor v2 线程上下文里执行 fn()，结束恢复原上下文。
+
+    上下文切换失败时按原上下文执行一次；fn 自身抛异常原样上抛、不重跑
+    （旧实现的 except 包住了 fn 调用，fn 抛异常会被再执行一遍）。
+    """
+    with per_monitor_dpi_context():
         return fn()
 
 
@@ -509,12 +576,13 @@ def monitor_work_area_at(x: int, y: int) -> tuple[int, int, int, int] | None:
     会被副屏工作区裁剪、窗口被拽到副屏边缘）。屏被拔掉后最近者返回
     剩余显示器，家坐标自然被拉回可见范围。"""
     try:
-        u32.MonitorFromPoint.restype = _HANDLE
-        u32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
-        u32.GetMonitorInfoW.restype = wt.BOOL
-        u32.GetMonitorInfoW.argtypes = [_HANDLE, ctypes.POINTER(_monitor_info_type())]
-        pt = wt.POINT(int(x), int(y))
-        return _work_area_from_handle(u32.MonitorFromPoint(pt, 2))
+        with per_monitor_dpi_context():
+            u32.MonitorFromPoint.restype = _HANDLE
+            u32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+            u32.GetMonitorInfoW.restype = wt.BOOL
+            u32.GetMonitorInfoW.argtypes = [_HANDLE, ctypes.POINTER(_monitor_info_type())]
+            pt = wt.POINT(int(x), int(y))
+            return _work_area_from_handle(u32.MonitorFromPoint(pt, 2))
     except Exception:
         return None
 
@@ -572,37 +640,41 @@ def capture_window(hwnd) -> Image.Image | None:
     该方式可抓取 Chromium 渲染内容（含被遮挡/非前台窗口），
     比 BitBlt / pyautogui.screenshot 更稳。DPI 缩放由调用方处理。
     """
-    rect = wt.RECT()
-    if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        return None
-    w, h = rect.right - rect.left, rect.bottom - rect.top
-    if w <= 0 or h <= 0:
-        return None
-    hdc_win = u32.GetWindowDC(hwnd)
-    if not hdc_win:
-        return None
-    try:
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
-        hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
-        if not hbmp:
+    # 整个截图流程在 per-monitor v2 线程上下文里做：尺寸按真实物理像素建
+    # 位图、PrintWindow 按物理分辨率渲染（进程若被虚拟化会拿到旧 DPI 的
+    # 缩放/错位画面，与判据口径不一致）。
+    with per_monitor_dpi_context():
+        rect = wt.RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        if w <= 0 or h <= 0:
+            return None
+        hdc_win = u32.GetWindowDC(hwnd)
+        if not hdc_win:
             return None
         try:
-            gdi32.SelectObject(hdc_mem, hbmp)
-            ok = u32.PrintWindow(hwnd, hdc_mem, 2)  # PW_RENDERFULLCONTENT
-            if not ok:
-                logger.debug("PrintWindow 返回 0")
-            bih = _BITMAPINFOHEADER()
-            bih.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-            bih.biWidth = w
-            bih.biHeight = -h  # top-down
-            bih.biPlanes = 1
-            bih.biBitCount = 32
-            bih.biCompression = 0
-            buf = ctypes.create_string_buffer(w * h * 4)
-            gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bih), 0)
-            return Image.frombuffer("RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1)
+            hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+            hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+            if not hbmp:
+                return None
+            try:
+                gdi32.SelectObject(hdc_mem, hbmp)
+                ok = u32.PrintWindow(hwnd, hdc_mem, 2)  # PW_RENDERFULLCONTENT
+                if not ok:
+                    logger.debug("PrintWindow 返回 0")
+                bih = _BITMAPINFOHEADER()
+                bih.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bih.biWidth = w
+                bih.biHeight = -h  # top-down
+                bih.biPlanes = 1
+                bih.biBitCount = 32
+                bih.biCompression = 0
+                buf = ctypes.create_string_buffer(w * h * 4)
+                gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bih), 0)
+                return Image.frombuffer("RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1)
+            finally:
+                gdi32.DeleteObject(hbmp)
+                gdi32.DeleteDC(hdc_mem)
         finally:
-            gdi32.DeleteObject(hbmp)
-            gdi32.DeleteDC(hdc_mem)
-    finally:
-        u32.ReleaseDC(hwnd, hdc_win)
+            u32.ReleaseDC(hwnd, hdc_win)

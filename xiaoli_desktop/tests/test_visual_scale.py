@@ -293,6 +293,39 @@ class TestBoundaryDetection(ScaleCase):
         self.assertAlmostEqual(b._message_region[0] * 900,
                                541.45 * 200 / 175, delta=2)
 
+    def test_measure_boundary_rescans_when_scale_changes_same_size(self):
+        """同分辨率下只改显示缩放：截图尺寸不变也要重扫分界。
+
+        100%→150% 时微信会话列物理宽度 310→465px：不重扫会拿 100% 的
+        分界（~314）当 150% 的聊天区左沿（应为 ~466），消息/标题读错位。
+        """
+        import numpy as np
+        from PIL import Image
+        from wx_backend.visual_backend import VisualBackend
+
+        def _win(w, h, boundary):
+            # 空谷宽度固定 26px：100%（上限 34）与 150%（上限 51）都在闸内
+            arr = np.full((h, w, 3), 250, dtype=np.uint8)
+            arr[:, :boundary] = (241, 241, 243)
+            for y in range(int(h * 0.2), int(h * 0.7), 60):
+                arr[y:y + 24, 20:max(30, boundary - 20)] = (60, 60, 62)
+            y0 = int(h * 0.60)
+            arr[y0:y0 + int(h * 0.10), boundary + 26:boundary + 326] = (238, 238, 240)
+            return Image.fromarray(arr)
+
+        # 窗口宽 1280：采样探针区（0.44w~0.52w = 563~666）始终落在聊天区，
+        # 100% 分界 ~300（逻辑列宽 310px）、150% 分界 ~466（×1.5）
+        b = VisualBackend()
+        vs.set_active_scale(100)
+        b._measure_boundary(_win(1280, 1500, 300))
+        self.assertIsNotNone(b._boundary_x)
+        self.assertLess(b._boundary_x, 330)
+        vs.set_active_scale(150)
+        b._measure_boundary(_win(1280, 1500, 466))
+        self.assertGreater(b._boundary_x, 440,
+                           "缩放变化后应重扫分界（不能复用旧档位缓存）")
+        self.assertAlmostEqual(b._message_region[0] * 1280, 468, delta=3)
+
 
 if __name__ == "__main__":
     unittest.main()

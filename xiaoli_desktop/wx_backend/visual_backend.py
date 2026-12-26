@@ -46,7 +46,7 @@ from .visual_win32 import (
     monitor_work_area,
     position_window, position_window_visible, pull_window_into_view,
     resize_window_visible, u32, visible_frame_margins, visible_window_size,
-    window_rect, wt,
+    window_origin, window_rect, wt,
 )
 from .visual_vision import (
     _anchor_avatar, _bucket_avatar, _connected_boxes, _contains,
@@ -87,6 +87,12 @@ _SELECTED_ROW_COLOR = {"dark": (13, 168, 105), "light": (21, 172, 112)}
 _SIZE_TOL = 4              # 像素：渲染取整/贴边吸附不触发调整
 _SIZE_CHECK_INTERVAL = 1.0  # 秒：复查节流（0.5s 轮询下约每秒一次）
 _SIZE_SETTLE = 1.5          # 秒：调整后静置期
+# 半屏窗口逻辑宽下限：低于它微信会折叠成「图标栏 + 头像列 + 聊天」窄栏布局
+# （会话列表不再显示名字、分界空谷过宽扫不出，三区域/头像判据全部失准）。
+# 真机矩阵：2560x1600 下 225%（逻辑宽 569px）仍为两栏压缩布局可读；250%
+# （512px）折叠窄栏读不到；1920x1080@175%（549px）可读。取 540 留余量：
+# 标记不支持并告警暂停读取，用户调低缩放/提高分辨率后自动恢复。
+_MIN_STANDARD_LOGICAL_W = 540
 # 输入面板中心距**窗口底**的固定像素（真机标定，1300x1610：面板占 h-267~h-39，
 # 中心 h-149）。窗口高度受工作区限制而变矮时同样成立——面板贴窗口底。
 _INPUT_BOX_CENTER_FROM_BOTTOM = 149
@@ -511,6 +517,10 @@ class VisualBackend:
         self.wechat_minimize_yield = False
         self._yield_reason = None
         self._activity_path = None
+        # 显示缩放过高导致微信折叠窄栏布局：_layout_key = 触发暂停的档位
+        # （None = 正常）；_layout_unsupported = True 时视觉读取整体暂停。
+        self._layout_key: int | None = None
+        self._layout_unsupported = False
         # 消息发送方式：background（默认：文字 WM_CHAR；媒体后台剪贴板定向
         # 粘贴，不置前、粘贴后恢复剪贴板）/ clipboard（旧方案：置前微信 + 剪贴板粘贴）
         self.send_mode = "background"
@@ -530,7 +540,7 @@ class VisualBackend:
         self._size_check_at: float = 0.0
         # 实测会话|聊天分界列（_measure_boundary）：窗口逻辑宽 < 标定宽时
         # 微信压缩会话列，静态锚 543.4×k 失准——空谷扫描实测值覆盖之。
-        # _boundary_key = 上次测量时的截图尺寸（尺寸不变不重扫）。
+        # _boundary_key = 上次测量时的截图尺寸 + 缩放档位（两者都不变不重扫）。
         self._boundary_x: int | None = None
         self._boundary_key: tuple | None = None
         # 三区域恒为模块内置常量（用户自定义标定已撤回，见文件头注释）
@@ -550,12 +560,17 @@ class VisualBackend:
                                boundary_px=self._boundary_x)
 
     def _measure_boundary(self, shot: Image.Image) -> None:
-        """实测会话|聊天分界列（截图尺寸变化才重扫，纯像素零 OCR）。
+        """实测会话|聊天分界列（截图尺寸或缩放档位变化才重扫，纯像素零 OCR）。
 
         空谷扫描（detect_boundary_x）命中 → 覆盖静态锚并立即重算三区域
         （调用方 _refresh 返回的这张截图马上按新区域裁剪）；扫不出（纯色/
-        异常帧）→ 回退静态锚。"""
-        key = shot.size
+        异常帧）→ 回退静态锚。
+
+        缓存键带当前缩放档位：同分辨率下只改显示缩放时截图尺寸不变，但
+        会话列物理宽度 = 逻辑列宽 × 缩放（100%→150% 时 314→466px）——不
+        重扫会拿旧档位的分界把聊天区左沿错切进会话列表（标题/消息读错位）。
+        """
+        key = (shot.size, active_scale())
         if key == self._boundary_key:
             return
         bx = detect_boundary_x(shot)
@@ -566,7 +581,8 @@ class VisualBackend:
         self._apply_regions(shot.size)
         if bx is not None:
             logger.info(f"[分界] 实测会话|聊天分界列 x={bx}"
-                        f"（窗口 {key[0]}x{key[1]}）")
+                        f"（窗口 {shot.size[0]}x{shot.size[1]}，"
+                        f"{active_scale()}% 档）")
 
     # ---- 强制窗口几何（尺寸强制 + 出屏救援；位置不钉死）----
 
@@ -626,6 +642,35 @@ class VisualBackend:
         if area:
             want_w = min(want_w, max(1, area[2] - area[0]))
             want_h = min(want_h, max(1, area[3] - area[1]))
+        # 布局过窄守卫：半屏窗口逻辑宽 < 下限 → 微信折叠窄栏布局（真机
+        # 2560x1600@250% 逻辑宽 512px），三区域/空谷判据全失准。明确告警
+        # 并暂停视觉读取（_refresh 返回 None），用户调低缩放后自动恢复；
+        # 窗口仍照常回半屏，恢复后无需重启。
+        cur_scale = active_scale()
+        logical_w = (want_w * 100.0 / cur_scale) if cur_scale else 0.0
+        too_narrow = bool(cur_scale and logical_w < _MIN_STANDARD_LOGICAL_W)
+        if too_narrow:
+            if getattr(self, "_layout_key", None) != cur_scale:
+                self._layout_key = cur_scale
+                self._layout_unsupported = True
+                logger.warning(
+                    f"[缩放] 显示缩放 {cur_scale}% 下半屏窗口逻辑宽仅 "
+                    f"{logical_w:.0f}px（<{_MIN_STANDARD_LOGICAL_W}px），"
+                    "微信会折叠成窄栏布局无法读取——请把显示缩放调低或提高分辨率")
+                self._log_yield_activity(
+                    "issue", "显示缩放过高，视觉通道已暂停",
+                    f"{cur_scale}% 缩放下窗口逻辑宽 {logical_w:.0f}px 过窄，"
+                    "微信进入窄栏布局；请调低显示缩放或提高分辨率",
+                    reason="layout_too_narrow")
+        elif getattr(self, "_layout_key", None) is not None:
+            self._layout_key = None
+            self._layout_unsupported = False
+            logger.info(f"[缩放] 窗口逻辑宽 {logical_w:.0f}px 已恢复正常布局，"
+                        "视觉通道恢复读取")
+            self._log_yield_activity(
+                "info", "显示缩放已恢复，继续监听",
+                "窗口逻辑宽恢复正常，视觉通道恢复读取",
+                reason="layout_restored")
         touched = []
         if abs(rect[2] - want_w) > _SIZE_TOL \
                 or abs(rect[3] - want_h) > _SIZE_TOL:
@@ -765,12 +810,13 @@ class VisualBackend:
 
     # ---- 协议：会话 ----
 
-    def _log_yield_activity(self, status, title, summary):
+    def _log_yield_activity(self, status, title, summary,
+                            reason="minimize_yield"):
         try:
             from xiaoli_app.activity_store import ActivityStore
             ActivityStore(getattr(self, "_activity_path", None)).add(
                 status=status, title=title, summary=summary,
-                reason="minimize_yield")
+                reason=reason)
         except Exception:
             pass
 
@@ -819,6 +865,8 @@ class VisualBackend:
         """
         if self._hwnd is None:
             raise BackendUnavailableError("后端未连接")
+        if getattr(self, "_layout_unsupported", False):
+            return None  # 缩放过高→微信窄栏布局：暂停读取等用户调低缩放
         if foreground:
             self._foreground()  # 被遮挡时 PrintWindow 返回黑图，先置前
         shot = capture_window(self._hwnd)
@@ -906,9 +954,7 @@ class VisualBackend:
         w, h = shot.size
         items = ocr_image(shot)
         self._session_coords.clear()
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        win_l, win_t = rect.left, rect.top
+        win_l, win_t = window_origin(self._hwnd)
         session_x_max = w * self._session_region[2]  # 列表区右边界（不含容差——+0.17 会把置顶会话的顶部标题 x≈0.42w 误纳为会话条目）
 
         # 1. 预筛选：会话列表列 + 过滤搜索框/时间戳
@@ -1015,9 +1061,7 @@ class VisualBackend:
         红圈 y ±58px（行高 ~110px，±58 覆盖主名+预览两行）。名字取条带内
         最上方的非标签/非预览行（与整表聚类同规则）。"""
         w, h = shot.size
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        py = bcy - rect.top
+        py = bcy - window_origin(self._hwnd)[1]
         l = int(w * self._session_region[0])
         r = int(w * self._session_region[2])
         half = _pxr(58)
@@ -1056,15 +1100,15 @@ class VisualBackend:
         # 强制窗口尺寸：监听每轮复查一次（用户拖动/最大化/吸附都会在此被拉回，
         # 因为三区域与像素判据都按 WINDOW_SIZE 标定）
         self.enforce_window_geometry()
+        if getattr(self, "_layout_unsupported", False):
+            return  # 缩放过高→窄栏布局：已告警，暂停红圈扫描
         shot = self._refresh(force=True, foreground=False)  # 红圈轮询：后台静默截图，不置前打断用户
         if shot is None:
             return
         badges = _detect_red_clusters(shot, region=self._session_region)
         if not badges:
             return
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        win_l, win_t = rect.left, rect.top
+        win_l, win_t = window_origin(self._hwnd)
         seen_rows: list[int] = []
         # 自上而下处理：与列表视觉顺序一致，也让「每轮只处理一个」的推进稳定
         for (bl, bt, br, bb) in sorted(badges, key=lambda b: (b[1], b[0])):
@@ -1204,10 +1248,9 @@ class VisualBackend:
         tier, name, line = picked
         if tier != "exact":
             logger.debug(f"[定位] {chat!r} 按 {tier} 命中标题行 {name!r}")
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        return (rect.left + sl + line["x"] + line["w"] // 2,
-                rect.top + st + line["y"] + line["h"] // 2)
+        win_l, win_t = window_origin(self._hwnd)
+        return (win_l + sl + line["x"] + line["w"] // 2,
+                win_t + st + line["y"] + line["h"] // 2)
 
     def _switch_chat(self, chat: str, force: bool = False) -> bool:
         """点击会话列表中的目标会话切换聊天。返回是否已切换。
@@ -1333,9 +1376,7 @@ class VisualBackend:
         if shot is None:
             return False
         w, h = shot.size
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        py = red_badge_y_or_item_y - rect.top
+        py = red_badge_y_or_item_y - window_origin(self._hwnd)[1]
         px = int(w * self._session_region[0]) + _pxr(5)  # 列表区左缘内侧空白带（避开头像/文字）
         if not (0 <= py < h and 0 <= px < w):
             return False
@@ -1357,9 +1398,7 @@ class VisualBackend:
         if shot is None:
             return
         w, h = shot.size
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        py = screen_y - rect.top
+        py = screen_y - window_origin(self._hwnd)[1]
         px = int(w * self._session_region[0]) + _pxr(5)
         if not (0 <= py < h and 0 <= px < w):
             return
@@ -1959,9 +1998,7 @@ class VisualBackend:
             boxes, min_top=min_top, exclude_rows=exclude_rows)
         if not boxes:
             return []
-        rect = wt.RECT()
-        u32.GetWindowRect(self._hwnd, ctypes.byref(rect))
-        win_l, win_t = rect.left, rect.top
+        win_l, win_t = window_origin(self._hwnd)
         msg_l = win_l + int(w * self._message_region[0])
         msg_t = win_t + int(h * self._message_region[1])
         return [(msg_l + l, msg_t + t, msg_l + r, msg_t + b)

@@ -21,6 +21,7 @@ from wx_backend.visual_backend import (
     find_window_by_title,
     window_rect,
 )
+from wx_backend.visual_win32 import per_monitor_dpi_context
 
 logger = logging.getLogger("xiaoli")
 
@@ -191,7 +192,9 @@ class MediaCaptureMixin:
             wr = window_rect(hwnd)
             if not wr:
                 return None
-            shot = pyautogui.screenshot(region=wr)
+            # 屏幕截图坐标/尺寸同样在 per-monitor v2 线程上下文里取（物理像素口径）
+            with per_monitor_dpi_context():
+                shot = pyautogui.screenshot(region=wr)
             # 屏幕坐标平移到主窗口图内坐标并夹紧边界（表情不可能越界，
             # 夹紧只是防测量瞬间窗口移动的脏数据）
             l = max(0, ml - wr[0])
