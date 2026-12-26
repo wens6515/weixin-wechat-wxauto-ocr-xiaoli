@@ -2206,5 +2206,32 @@ class TestBackgroundSendMode(unittest.TestCase):
             _fg.assert_called_once()
 
 
+class TestClearStaleUnread(unittest.TestCase):
+    """滞留红圈清理：已选中会话行时后台点行两次（取消→重新选中）清粘滞未读。"""
+
+    def test_selected_row_clicked_twice(self):
+        b = VisualBackend()
+        b._hwnd = 0x1234
+        with mock.patch.object(b, "_is_row_selected", return_value=True), \
+             mock.patch.object(b, "_click") as click, \
+             mock.patch("wx_backend.visual_backend.time.sleep"):
+            self.assertTrue(b.clear_stale_unread(100, 200))
+        self.assertEqual(click.call_count, 2)
+        self.assertEqual(click.call_args_list[0][0][0],
+                         click.call_args_list[1][0][0])
+
+    def test_unselected_row_uses_single_click_badge_row(self):
+        b = VisualBackend()
+        b._hwnd = 0x1234
+        with mock.patch.object(b, "_is_row_selected", return_value=False), \
+             mock.patch.object(b, "_click_badge_row", return_value=True) as cbr:
+            self.assertTrue(b.clear_stale_unread(100, 200))
+        cbr.assert_called_once_with(100, 200)
+
+    def test_no_window_returns_false(self):
+        b = VisualBackend()
+        self.assertFalse(b.clear_stale_unread(1, 2))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1874,6 +1874,35 @@ class VisualBackend:
         finally:
             ch.restore_default_capture(orig)
 
+    def clear_stale_unread(self, bcx: int, bcy: int) -> bool:
+        """清除当前已选中会话的粘滞未读红圈（后台点行两次：取消→重新选中）。
+
+        场景：红圈还在但窗口空（bot 已回复；常见于后台回复未触发微信已读
+        交互、手机端未读同步回来，或切换缩放/重排后红圈重现）。此时会话
+        行本就处于选中态，后台 PostMessage 点输入框清不掉这种粘滞未读
+        （真机验证）；点该行两次（微信列表 toggle：取消选中→重新选中）后
+        未读角标消失且会话保持选中。若当前并未选中（采样色缺失/异常）则
+        只走一次 _click_badge_row（选中即清），避免把选中又切掉。
+        返回是否执行了清理动作（不代表角标一定已清，调用方以实际检测为准）。"""
+        if self._hwnd is None:
+            return False
+        try:
+            selected = (self._selected_row_color is not None
+                        and self._is_row_selected(bcy))
+        except Exception:
+            selected = False
+        if not selected:
+            return bool(self._click_badge_row(bcx, bcy))
+        try:
+            self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
+            time.sleep(0.6)
+            self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
+            time.sleep(0.6)
+            return True
+        except Exception as e:
+            logger.warning(f"[已读] 清理滞留红圈点击失败: {e}")
+            return False
+
     def mark_session_read(self) -> bool:
         """点击一次输入框让当前会话标记已读（清红圈），不切换会话。
 

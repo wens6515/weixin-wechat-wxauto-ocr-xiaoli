@@ -2239,7 +2239,7 @@ class AgentBot(WeChatBot):
             assume_switched=switched)
         if not (win.get("has_other") or win.get("has_text") or win.get("has_media")):
             logger.info(f"[跳过] {chat_name or entry} 窗口空（bot 已回复或无对方消息）")
-            self._clear_stale_unread()
+            self._clear_stale_unread(entry)
             return False
         # 读窗口内对方新消息（get_messages 内部 read_title 会刷新
         # _current_is_group 为本次会话权威值——群聊判定必须在这之后读取，
@@ -2255,7 +2255,7 @@ class AgentBot(WeChatBot):
                 chat_name, skip_bot=self._pending_placeholders.get(chat_name, 0),
                 assume_switched=switched)
             if not (win.get("has_other") or win.get("has_text") or win.get("has_media")):
-                self._clear_stale_unread()
+                self._clear_stale_unread(entry)
                 return False
             window_msgs = _window_msgs(win)
         # 会话身份以标题区读取为准（用户定案）：标题解析出的权威名统一用于
@@ -2690,13 +2690,23 @@ class AgentBot(WeChatBot):
         except Exception as e:
             logger.warning(f"[已读] 标记已读失败: {e}")
 
-    def _clear_stale_unread(self):
-        """红圈还在但窗口空（bot 已回复或无对方消息）：点输入框清圈防滞留。
+    def _clear_stale_unread(self, entry=None):
+        """红圈还在但窗口空（bot 已回复或无对方消息）：清圈防滞留循环。
 
         典型场景：后台发送回复未触发微信「已读」交互，手机端未读同步回来
         （或用户手动标未读后已回复），切缩放/重排后红圈重现——窗口里没有
         新的对方消息可回，红圈每轮被迭代到、每 0.5s 打一条 [未读] 日志并
-        无限退避重试。点一次输入框把当前会话标记已读即可收敛。"""
+        无限退避重试。优先用后端的 clear_stale_unread(bcx, bcy)（后台点会话
+        行两次：取消→重新选中，清掉粘滞未读）；没有位置条目或不支持时回退
+        点一次输入框标记已读。"""
+        toggle = getattr(self.wx, "clear_stale_unread", None)
+        if toggle is not None and isinstance(entry, tuple) and len(entry) == 2:
+            try:
+                if toggle(int(entry[0]), int(entry[1])):
+                    logger.info("[已读] 窗口空但红圈滞留——已重新选中会话标记已读")
+                    return
+            except Exception as e:
+                logger.warning(f"[已读] 清除滞留红圈失败: {e}")
         mark_read = getattr(self.wx, "mark_session_read", None)
         if mark_read is None:
             return

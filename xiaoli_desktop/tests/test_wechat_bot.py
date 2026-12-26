@@ -1953,6 +1953,35 @@ class TestStaleUnreadCleanup(unittest.TestCase):
         bot.wx = object()
         bot._clear_stale_unread()  # 无 mark_session_read：静默跳过，不抛异常
 
+    def test_empty_window_prefers_row_toggle(self):
+        """有位置条目且后端支持 clear_stale_unread → 用点行两次清粘滞红圈。"""
+        from xiaoli_bot import AgentBot
+
+        calls = []
+
+        class _Wx:
+            def analyze_window(self, chat, skip_bot=0, assume_switched=False):
+                return {"has_other": False, "has_text": False, "has_media": False}
+
+            def clear_stale_unread(self, bcx, bcy):
+                calls.append((bcx, bcy))
+                return True
+
+            def mark_session_read(self):
+                calls.append("mark")
+
+        bot = AgentBot.__new__(AgentBot)
+        bot.nickname = "小漓"
+        bot._pending_placeholders = {}
+        bot.wx = _Wx()
+        self.assertFalse(bot._handle_unread_session((1125, 162), switched=True))
+        self.assertEqual(calls, [(1125, 162)],
+                         "不应回退点输入框（清不掉粘滞未读）")
+        # 非位置条目（无坐标）→ 回退 mark_session_read
+        calls.clear()
+        bot._clear_stale_unread("王文生")
+        self.assertEqual(calls, ["mark"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
