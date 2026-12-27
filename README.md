@@ -4,7 +4,7 @@
   <p><b>微信 AI 机器人 · 视觉版</b></p>
   <p><sub>不碰 UIA / CDP / 本地数据库，靠截图 + OCR 走微信 PC 4.x</sub></p>
   <p>
-    <img src="https://img.shields.io/badge/version-3.9.10-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
+    <img src="https://img.shields.io/badge/version-3.5.10-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
     <img src="https://img.shields.io/badge/WeChat_PC-4.x-35C48D?style=flat-square&amp;labelColor=0B2540" alt="WeChat PC 4.x">
     <img src="https://img.shields.io/badge/Windows-10+-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=windows&amp;logoColor=white" alt="Windows 10+">
     <img src="https://img.shields.io/badge/Python-3.12-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=python&amp;logoColor=white" alt="Python 3.12">
@@ -19,7 +19,7 @@
 <!-- 跨缩放适配自 v3.4.0 起落地；本提示随版本维护 -->
 
 > [!WARNING]
-> **v3.9.10 是「任务桥无头执行 · 任务页配置与执行实况」版本**：任务桥不再打开天枢 CLI 窗口、不再靠粘贴首轮提示词与发送 `/yes`——投递任务后由小漓后台以无头模式运行 `rivet -p "开始处理" --stream-json --dangerously-skip-permissions`（不弹窗、不抢焦点、不碰剪贴板，并发任务自动排队续跑）；任务桥指令改为自动维护任务目录的 `.rivet.md`（天枢作为项目指令自动读入）；任务页接管任务桥设置——开关、天枢模型配置（读天枢运行时模型池、模型标注识图能力、可勾选「该模型支持看图」、自定义 OpenAI 兼容端点、一键带入小漓聊天模型配置）、天枢 CLI 版本/更新/安装，以及实时「执行实况」事件流；并修复天枢无头「一错全错」导致的假失败（退出码非 0 但任务 `result.json` 为 success 时显示「任务已完成（过程中有工具报错）」、不再记 issue）与任务页模型列表和运行时模型池不一致的问题。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.9。
+> **v3.5.10 是「任务桥无头执行 · 任务页配置与执行实况」版本**：任务桥不再打开天枢 CLI 窗口、不再靠粘贴首轮提示词与发送 `/yes`——投递任务后由小漓后台以无头模式运行 `rivet -p "开始处理" --stream-json --dangerously-skip-permissions`（不弹窗、不抢焦点、不碰剪贴板，并发任务自动排队续跑）；任务桥指令改为自动维护任务目录的 `.rivet.md`（天枢作为项目指令自动读入）；任务页接管任务桥设置——开关、天枢模型配置（读天枢运行时模型池、模型标注识图能力、可勾选「该模型支持看图」、自定义 OpenAI 兼容端点、一键带入小漓聊天模型配置）、天枢 CLI 版本/更新/安装，以及实时「执行实况」事件流；并修复天枢无头「一错全错」导致的假失败（退出码非 0 但任务 `result.json` 为 success 时显示「任务已完成（过程中有工具报错）」、不再记 issue）与任务页模型列表和运行时模型池不一致的问题。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.9。
 
 > [!WARNING]
 > **自 v3.4.0 起，小漓适配各种 DPI 与显示缩放**——不再要求固定的分辨率与缩放比例（此前版本要求 2560×1600 + 175%）。v3.5.8 修复了运行期切换分辨率/缩放与在非 100% 缩放下启动后的坐标虚拟化问题，切换后无需重启即可自动重新适配。
@@ -65,9 +65,9 @@
 
 ## 下载安装（桌面版）
 
-**v3.9.10 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
+**v3.5.10 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
 
-👉 [点击下载 `xiaoli-setup-v3.9.10.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.9.10/xiaoli-setup-v3.9.10.exe)
+👉 [点击下载 `xiaoli-setup-v3.5.10.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.10/xiaoli-setup-v3.5.10.exe)
 
 > 想下载旧版本？前往 [Releases 页面](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases) 查看 v2.1.0 / v2.0.0 / v1.x 等所有历史版本与更新记录。
 
@@ -316,7 +316,7 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 
 ## 更新记录
 
-- [v3.9.10 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.9.10.md)（任务桥无头执行 / 任务页模型配置与执行实况 / 运行时模型池与识图标注 / 假失败兜底）
+- [v3.5.10 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.10.md)（任务桥无头执行 / 任务页模型配置与执行实况 / 运行时模型池与识图标注 / 假失败兜底）
 - [v3.5.9 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.9.md)（智能静默清红圈 / 头像下方后台清圈 / 私聊已读不再读游标）
 - [v3.5.8 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.8.md)（跨分辨率/缩放切换适配修复 / 分界重扫 / 缩放过高提示 / 滞留红圈清理）
 - [v3.5.7 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.7.md)（后台发送不抢焦点 / 发送模式切换 / 媒体后台定向粘贴）
