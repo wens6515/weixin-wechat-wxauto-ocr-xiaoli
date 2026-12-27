@@ -469,6 +469,40 @@ def ensure_bridge_readme(tasks_dir):
         return False
 
 
+def build_bridge_instructions(cfg):
+    """任务桥项目指令（tasks_dir/.rivet.md 正文）：复用首轮提示词（自定义文件优先）。"""
+    return build_first_prompt(cfg or {})
+
+
+def ensure_bridge_instructions(tasks_dir, cfg=None, text=None):
+    """写入/更新 tasks_dir/.rivet.md（天枢无头模式自动作为项目上下文加载）。
+
+    返回 True = 写入或内容有更新；False = 内容未变或失败（不抛异常）。
+    """
+    if not tasks_dir:
+        return False
+    body = text if text is not None else build_bridge_instructions(cfg or {})
+    body = (body or "").strip()
+    if not body:
+        return False
+    path = os.path.join(tasks_dir, ".rivet.md")
+    try:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                if f.read().strip() == body:
+                    return False
+        except OSError:
+            pass
+        os.makedirs(tasks_dir, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body + "\n")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
 def launch_tianshu(cfg):
     """启动天枢 CLI（rivet）：在用户选的工作间（tasks_dir）下开新 cmd 窗口运行 rivet。
 

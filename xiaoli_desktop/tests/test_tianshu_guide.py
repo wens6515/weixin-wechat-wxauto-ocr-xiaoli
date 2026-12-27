@@ -90,46 +90,177 @@ class TestGuideOpen(_BridgeBase):
 
 
 class TestGuideFinish(_BridgeBase):
-    """「我已配置完成」= 只发 /yes + 关窗（与引导文案承诺一致）。
+    """「我已配置完成」= 后台 CLI 设全自动审批档（无头模式不再向窗口发 /yes）。"""
 
-    真机反馈：这里曾先发一遍首轮提示词（832 字任务桥协议），用户看到一大段
-    文本被粘进刚配好的 CLI，以为程序发错了。首轮提示词归属「引擎初始化完成
-    时后台自动发一次」+ 首页「重发一次」；而本流程紧接着关窗（进程树被杀），
-    在这里发等于发进一个马上被销毁的会话。"""
+    def test_finish_sets_approval_and_marks_guided(self):
+        with mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(True, "dangerously-skip-permissions")) as sa:
+            with mock.patch.object(setup, "find_cli_window", return_value="npm prefix"):
+                with mock.patch.object(setup, "close_window_by_title") as cw:
+                    r = self.bridge.tianshu_guide_finish()
+        self.assertTrue(r["ok"])
+        sa.assert_called_once_with("dangerously-skip-permissions")
+        self.assertTrue(self.bridge.ctx.cfg["tianshu_guided"])
+        self.save.assert_called_once()
+        cw.assert_called_once_with("npm prefix")
 
-    def test_finish_sends_yes_only_then_marks_guided(self):
-        with mock.patch.object(setup, "find_cli_window", return_value="npm prefix"):
-            with mock.patch.object(setup, "build_first_prompt") as bf:
-                with mock.patch.object(setup, "send_prompt_to_tianshu") as sp:
-                    with mock.patch.object(setup, "send_yes_and_close",
-                                           return_value=True) as sy:
-                        r = self.bridge.tianshu_guide_finish()
+    def test_finish_without_window_still_ok(self):
+        with mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(True, "dangerously-skip-permissions")):
+            with mock.patch.object(setup, "find_cli_window", return_value=None):
+                with mock.patch.object(setup, "close_window_by_title") as cw:
+                    r = self.bridge.tianshu_guide_finish()
+        self.assertTrue(r["ok"])
+        cw.assert_not_called()
+        self.assertTrue(self.bridge.ctx.cfg["tianshu_guided"])
+
+    def test_finish_failure_not_marked(self):
+        with mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(False, "未找到 rivet 命令")):
+            with mock.patch.object(setup, "find_cli_window", return_value=None):
+                r = self.bridge.tianshu_guide_finish()
+        self.assertFalse(r["ok"])
+        self.assertIn("全自动", r["error"])
+        self.assertNotIn("tianshu_guided", self.bridge.ctx.cfg)
+        self.save.assert_not_called()
+
+
+class TestTaskBridgeApis(_BridgeBase):
+    """任务页后端：无头模式的状态/配置/更新接口 + 指令文件刷新。"""
+
+    def test_status_without_cli(self):
+        with mock.patch("xiaoli_app.tianshu_cli.find_rivet", return_value=None), \
+             mock.patch("xiaoli_app.task_stream.TaskStreamStore.recent",
+                        return_value=[]):
+            r = self.bridge.taskbridge_status()
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["installed"])
+        self.assertEqual(r["providers"], [])
+        self.assertFalse(r["running"])
+        self.assertEqual(r["events"], [])
+
+    def test_status_with_cli_summarizes(self):
+        show = {"provider": {"default": "deepseek", "providers": {
+                    "deepseek": {"baseUrl": "https://api.deepseek.com/v1",
+                                 "models": [{"id": "deepseek-v4-flash"}],
+                                 "apiKey": "***3df2"}}},
+                "agent": {"defaultModel": "deepseek:deepseek-v4-flash",
+                          "approval": "dangerously-skip-permissions"}}
+        with mock.patch("xiaoli_app.tianshu_cli.find_rivet", return_value=r"C:\npm\rivet.cmd"), \
+             mock.patch("xiaoli_app.tianshu_cli.get_version", return_value="3.22.0"), \
+             mock.patch("xiaoli_app.tianshu_cli.config_show", return_value=show), \
+             mock.patch("xiaoli_app.task_stream.TaskStreamStore.recent", return_value=[]):
+            r = self.bridge.taskbridge_status()
+        self.assertTrue(r["installed"])
+        self.assertEqual(r["version"], "3.22.0")
+        self.assertEqual(r["default_model"], "deepseek:deepseek-v4-flash")
+        self.assertEqual(r["approval"], "dangerously-skip-permissions")
+        self.assertTrue(r["providers"][0]["key_set"])
+        self.assertEqual(r["providers"][0]["models"],
+                         [{"id": "deepseek-v4-flash", "supportsVision": False}])
+
+    def test_status_prefers_runtime_keys_models(self):
+        show = {"provider": {"default": "deepseek", "providers": {
+                    "deepseek": {"baseUrl": "https://api.deepseek.com/v1",
+                                 "models": [{"id": "a"},
+                                            {"id": "b", "supportsVision": True}],
+                                 "keys": [{"id": "default", "models": [
+                                     {"id": "a", "supportsVision": True}]}],
+                                 "apiKey": "***3df2"}}},
+                "agent": {"defaultModel": "deepseek:a",
+                          "approval": "dangerously-skip-permissions"}}
+        with mock.patch("xiaoli_app.tianshu_cli.find_rivet", return_value=r"C:\npm\rivet.cmd"), \
+             mock.patch("xiaoli_app.tianshu_cli.get_version", return_value="3.22.0"), \
+             mock.patch("xiaoli_app.tianshu_cli.config_show", return_value=show), \
+             mock.patch("xiaoli_app.task_stream.TaskStreamStore.recent", return_value=[]):
+            r = self.bridge.taskbridge_status()
+        self.assertEqual(r["providers"][0]["models"],
+                         [{"id": "a", "supportsVision": True}])
+
+    def test_save_provider_ok(self):
+        with mock.patch("xiaoli_app.tianshu_cli.apply_provider_config",
+                        return_value=(True, "deepseek · deepseek-v4-flash")) as ap, \
+             mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(True, "dangerously-skip-permissions")):
+            r = self.bridge.taskbridge_save_provider(
+                "deepseek", api_key="sk-x", model="deepseek-v4-flash")
         self.assertTrue(r["ok"])
         self.assertTrue(self.bridge.ctx.cfg["tianshu_guided"])
         self.save.assert_called_once()
-        sy.assert_called_once_with("npm prefix")     # 只发 /yes + 关窗
-        sp.assert_not_called()                        # 不发首轮提示词
-        bf.assert_not_called()
+        self.assertEqual(ap.call_args.kwargs["api_key"], "sk-x")
+        self.assertEqual(ap.call_args.kwargs["model"], "deepseek-v4-flash")
 
-    def test_finish_without_window_errors(self):
-        with mock.patch.object(setup, "find_cli_window", return_value=None):
-            with mock.patch.object(setup, "send_yes_and_close") as sy:
-                with mock.patch.object(setup, "send_prompt_to_tianshu") as sp:
-                    r = self.bridge.tianshu_guide_finish()
+    def test_save_provider_with_vision_flag(self):
+        with mock.patch("xiaoli_app.tianshu_cli.apply_provider_config",
+                        return_value=(True, "ok")), \
+             mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(True, "dangerously-skip-permissions")), \
+             mock.patch("xiaoli_app.tianshu_cli.set_model_vision",
+                        return_value=(True, "已写入")) as smv:
+            r = self.bridge.taskbridge_save_provider(
+                "deepseek", api_key="", model="deepseek-v4-flash", vision=True)
+        self.assertTrue(r["ok"])
+        self.assertIn("支持看图", r["message"])
+        smv.assert_called_once_with("deepseek", "deepseek-v4-flash", True)
+
+    def test_save_provider_vision_failure_reported(self):
+        with mock.patch("xiaoli_app.tianshu_cli.apply_provider_config",
+                        return_value=(True, "ok")), \
+             mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(True, "dangerously-skip-permissions")), \
+             mock.patch("xiaoli_app.tianshu_cli.set_model_vision",
+                        return_value=(False, "没找到")):
+            r = self.bridge.taskbridge_save_provider(
+                "deepseek", api_key="", model="m", vision=False)
+        self.assertTrue(r["ok"])
+        self.assertIn("识图标记未写入", r["message"])
+
+    def test_save_provider_validation(self):
+        self.assertFalse(self.bridge.taskbridge_save_provider("", "k", "m")["ok"])
+        self.assertFalse(self.bridge.taskbridge_save_provider("deepseek", "k", "")["ok"])
+
+    def test_save_provider_cli_failure(self):
+        with mock.patch("xiaoli_app.tianshu_cli.apply_provider_config",
+                        return_value=(False, "配置供应商失败")):
+            r = self.bridge.taskbridge_save_provider("deepseek", "k", "m")
         self.assertFalse(r["ok"])
-        self.assertIn("未检测到天枢 CLI 窗口", r["error"])
-        sy.assert_not_called()
-        sp.assert_not_called()
+        self.assertIn("配置供应商失败", r["error"])
         self.assertNotIn("tianshu_guided", self.bridge.ctx.cfg)
 
-    def test_finish_send_failure_not_marked(self):
-        with mock.patch.object(setup, "find_cli_window", return_value="npm prefix"):
-            with mock.patch.object(setup, "send_yes_and_close",
-                                   return_value=False):
-                r = self.bridge.tianshu_guide_finish()
+    def test_use_chat_config_ok(self):
+        with mock.patch("xiaoli_app.tianshu_cli.configure_from_chat",
+                        return_value=(True, "已使用小漓聊天配置：deepseek · deepseek-flash")), \
+             mock.patch("xiaoli_app.tianshu_cli.set_approval",
+                        return_value=(True, "dangerously-skip-permissions")):
+            r = self.bridge.taskbridge_use_chat_config()
+        self.assertTrue(r["ok"])
+        self.assertIn("deepseek", r["message"])
+        self.assertTrue(self.bridge.ctx.cfg["tianshu_guided"])
+
+    def test_use_chat_config_failure(self):
+        with mock.patch("xiaoli_app.tianshu_cli.configure_from_chat",
+                        return_value=(False, "小漓的聊天模型还没配置 API Key")):
+            r = self.bridge.taskbridge_use_chat_config()
         self.assertFalse(r["ok"])
-        self.assertNotIn("tianshu_guided", self.bridge.ctx.cfg)
-        self.save.assert_not_called()
+        self.assertIn("API Key", r["error"])
+
+    def test_send_first_prompt_updates_instructions_file(self):
+        self.bridge.ctx.cfg["task_enabled"] = True
+        self.bridge.ctx.cfg["tasks_dir"] = "D:\\tasks"
+        with mock.patch.object(setup, "ensure_bridge_instructions",
+                               return_value=True) as ebi:
+            r = self.bridge.send_first_prompt()
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["updated"])
+        ebi.assert_called_once()
+        self.assertEqual(ebi.call_args[0][0], "D:\\tasks")
+
+    def test_send_first_prompt_skipped_when_disabled(self):
+        self.bridge.ctx.cfg["task_enabled"] = False
+        with mock.patch.object(setup, "ensure_bridge_instructions") as ebi:
+            r = self.bridge.send_first_prompt()
+        self.assertTrue(r.get("skipped"))
+        ebi.assert_not_called()
 
 
 class TestFirstRunDefaultsTaskBridge(_BridgeBase):

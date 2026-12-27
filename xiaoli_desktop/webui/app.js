@@ -137,7 +137,7 @@ let curKey = "home";
 const PAGE_LOADERS = {
   usage: () => loadUsage(), cards: () => loadCards(),
   models: () => loadModels(), memory: () => loadMemory(),
-  logs: () => initLogPage(), tasks: () => loadTasks(),
+  logs: () => initLogPage(), tasks: () => loadTasksPage(),
   persona: () => loadPersona(), settings: () => initSettingsPage(),
 };
 
@@ -688,13 +688,14 @@ $("#btnInstallTianshu").addEventListener("click", async () => {
   if (!r.ok) toast(r.error || "安装任务启动失败", "err");
 });
 function onInstallProgress(p) {
-  const bars = [$("#installBar"), $("#tgInstallBar")].filter(Boolean);
+  const bars = [$("#installBar"), $("#tgInstallBar"), $("#tbInstallBar")].filter(Boolean);
   if (p.done) {
     bars.forEach((b) => (b.hidden = true));
     toast(p.ok ? "天枢 CLI 安装完成 ✓" : "安装失败：" + (p.error || "未知错误"),
       p.ok ? "ok" : "err");
     if (p.ok) {
       checkEnv();
+      if (typeof loadTaskBridge === "function") loadTaskBridge();
       // 引导弹窗开着时刷新状态（安装完应能点「打开天枢 CLI」了）
       if (!$("#modalTianshuGuide").hidden) openTianshuGuide();
     }
@@ -708,8 +709,8 @@ function onInstallProgress(p) {
 }
 $("#btnSendPrompt").addEventListener("click", async () => {
   const r = await API.send_first_prompt();
-  if (r.ok) toast("正在发送首轮提示词…（结果见提示）");
-  else toast(r.error || "发送失败", "err");
+  if (r.ok) toast(r.message || (r.skipped ? "任务桥未开启，已跳过" : "任务桥指令文件已更新 ✓"), "ok");
+  else toast(r.error || "更新失败", "err");
 });
 let lastReleaseUrl = "";
 async function checkUpdate(silent) {
@@ -1567,6 +1568,403 @@ async function loadTasks() {
 }
 $("#btnTaskRefresh").addEventListener("click", loadTasks);
 
+/* ============================================================
+   任务桥：开关 / 天枢配置 / CLI 更新 / 执行实况
+   ============================================================ */
+const TB = { providers: [], defaultProvider: "", defaultModel: "", running: false,
+             chat: {}, stream: [], pendingSay: null, seen: new Set(),
+             resultLines: {}, verdicts: {} };
+
+async function loadTasksPage() {
+  loadTasks();
+  loadTaskBridge();
+}
+
+function tbProvById(id) {
+  return (TB.providers || []).find((p) => p.id === id) || null;
+}
+
+function tbSelectedModel() {
+  const sel = $("#tbProvider");
+  if (!sel) return null;
+  if (sel.value === "__custom__") {
+    return { id: ($("#tbCustomModel").value || "").trim(), supportsVision: false,
+             isCustom: true, provider: null };
+  }
+  const p = tbProvById(sel.value);
+  const msel = $("#tbModel");
+  const mid = msel ? msel.value : "";
+  const m = ((p && p.models) || []).find((x) => (x && typeof x === "object" ? x.id : x) === mid);
+  return { id: mid, supportsVision: !!(m && typeof m === "object" && m.supportsVision),
+           isCustom: false, provider: p };
+}
+
+function tbSyncVisionCheckbox() {
+  const chk = $("#tbVisionChk");
+  if (!chk) return;
+  const info = tbSelectedModel();
+  chk.checked = !!(info && !info.isCustom && info.supportsVision);
+}
+
+function tbRenderVisionHint() {
+  const hint = $("#tbVisionHint");
+  const chk = $("#tbVisionChk");
+  if (!hint || !chk) return;
+  const info = tbSelectedModel();
+  if (!info || !info.id) { hint.textContent = ""; return; }
+  const checked = !!chk.checked;
+  const saved = !!info.supportsVision;
+  if (checked) {
+    hint.textContent = saved
+      ? "该模型已声明支持识图：图片会直接交给主模型读取。"
+      : "保存后该模型会标记为支持识图：图片直接交给主模型读取。";
+    return;
+  }
+  if (saved) {
+    hint.textContent = "当前未勾选：保存后会关闭该模型的识图标记（图片改走天枢的识图桥，或遇到图片时报错）。";
+    return;
+  }
+  const others = info.isCustom ? [] : ((info.provider && info.provider.models) || [])
+    .filter((x) => x && x.supportsVision && x.id !== info.id).map((x) => x.id);
+  if (others.length) {
+    hint.textContent = "该模型未标注识图：天枢遇到图片时会尝试用同供应商的视觉模型（"
+      + others.join("、") + "）自动识图。";
+  } else {
+    hint.textContent = "该模型未标注识图，且该供应商没有其他可识图的模型：天枢遇到图片时会报「未配置识图模型」。"
+      + "可换支持识图的模型，或勾选「该模型支持看图」后保存。";
+  }
+}
+
+function tbRenderChatHint() {
+  const el = $("#tbChatHint");
+  const c = (TB.chat || {});
+  if (!el) return;
+  el.textContent = c.available
+    ? `小漓当前聊天配置：${c.name || c.xiaoli_id || "—"} · ${c.model || "—"}（可一键带入到天枢）`
+    : "小漓当前聊天配置：还没填好供应商 / API Key（可到「模型」页填写，或直接在上面手动选择）";
+}
+
+function tbSyncProviderUi() {
+  const sel = $("#tbProvider");
+  if (!sel) return;
+  const isCustom = sel.value === "__custom__";
+  $("#tbCustomRow").hidden = !isCustom;
+  $("#tbModel").hidden = isCustom;
+  $("#tbCustomModel").hidden = !isCustom;
+  if (!isCustom) {
+    const p = tbProvById(sel.value);
+    const models = (p && p.models) || [];
+    const ids = models.map((m) => (m && typeof m === "object" ? m.id : m));
+    const msel = $("#tbModel");
+    const cur = msel.value;
+    msel.innerHTML = models.map((m) => {
+      const id = (m && typeof m === "object") ? m.id : m;
+      const vis = !!(m && typeof m === "object" && m.supportsVision);
+      return `<option value="${esc(id)}">${esc(id)}（${vis ? "支持识图" : "不支持识图"}）</option>`;
+    }).join("")
+      || `<option value="">（该供应商暂无可用模型，可选自定义手动填写）</option>`;
+    const dm = (TB.defaultModel || "").split(":")[1] || "";
+    if (cur && ids.includes(cur)) msel.value = cur;
+    else if (dm && ids.includes(dm)) msel.value = dm;
+    $("#tbApiKey").placeholder = p && p.key_set
+      ? `已保存 (${p.key_hint || "Key"})，留空沿用` : "sk-…";
+  } else {
+    $("#tbApiKey").placeholder = "sk-…（自定义端点必填，除非端点不需要 Key）";
+  }
+  tbSyncVisionCheckbox();
+  tbRenderVisionHint();
+  tbRenderChatHint();
+}
+
+function tbRenderProviderSelect() {
+  const sel = $("#tbProvider");
+  if (!sel) return;
+  const cur = sel.value;
+  const opts = [];
+  (TB.providers || []).forEach((p) => {
+    const tags = [];
+    if (p.is_default) tags.push("默认");
+    if (p.key_set) tags.push("已配 Key");
+    opts.push(`<option value="${esc(p.id)}">${esc(p.id)}${tags.length ? "（" + tags.join(" · ") + "）" : ""}</option>`);
+  });
+  opts.push(`<option value="__custom__">＋ 自定义 OpenAI 兼容端点…</option>`);
+  sel.innerHTML = opts.join("");
+  const has = (v) => v && [...sel.options].some((o) => o.value === v);
+  if (has(cur)) sel.value = cur;
+  else if (has(TB.defaultProvider)) sel.value = TB.defaultProvider;
+  tbSyncProviderUi();
+}
+
+function resetTaskStreamDom(events) {
+  const body = $("#taskStreamBody");
+  if (!body) return;
+  body.innerHTML = "";
+  TB.stream = [];
+  TB.seen = new Set();
+  TB.pendingSay = null;
+  TB.resultLines = {};
+  TB.verdicts = {};
+  if (!events.length) {
+    body.innerHTML = `<div class="task-stream-empty">还没有执行记录——天枢开始处理任务后，这里会实时显示它调用的工具、说的话和报错。</div>`;
+    return;
+  }
+  events.forEach((rec) => appendTaskStreamRec(rec));
+  const last = events[events.length - 1];
+  const st = $("#taskStreamState");
+  if (st) st.textContent = last.kind === "run_end" ? "最近一次执行" : "天枢正在执行…";
+  body.scrollTop = body.scrollHeight;
+}
+
+function handleTaskStreamPush(items) {
+  if (!items || !items.length) return;
+  const body = $("#taskStreamBody");
+  if (!body) return;
+  items.forEach((rec) => appendTaskStreamRec(rec));
+  body.scrollTop = body.scrollHeight;
+  const last = items[items.length - 1];
+  const st = $("#taskStreamState");
+  if (st) st.textContent = last.kind === "run_end" ? "最近一次执行" : "天枢正在执行…";
+}
+
+function tbKeyOf(rec) {
+  let tail = "";
+  try {
+    tail = JSON.stringify(rec.ev || rec.text || rec.exit_code || "").slice(0, 80);
+  } catch (e) { tail = ""; }
+  return `${rec.kind || ""}|${rec.run || ""}|${rec.ts || ""}|${tail}`;
+}
+
+function tbFmtTs(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function tbArgsBrief(input) {
+  try {
+    const s = typeof input === "string" ? input : JSON.stringify(input);
+    return s && s !== "{}" ? " " + s.slice(0, 140) : "";
+  } catch (e) { return ""; }
+}
+
+function tbAppendLine(text, cls) {
+  const body = $("#taskStreamBody");
+  if (!body) return null;
+  const empty = body.querySelector(".task-stream-empty");
+  if (empty) empty.remove();
+  const row = document.createElement("div");
+  row.className = "task-stream-line" + (cls ? " " + cls : "");
+  const t = document.createElement("span");
+  t.className = "ts-t";
+  t.textContent = text;
+  row.appendChild(t);
+  body.appendChild(row);
+  return t;
+}
+
+function appendTaskStreamRec(rec) {
+  if (!rec || typeof rec !== "object") return;
+  const key = tbKeyOf(rec);
+  if (TB.seen.has(key)) return;
+  TB.seen.add(key);
+  if (TB.seen.size > 1200) TB.seen = new Set([...TB.seen].slice(-600));
+  TB.stream.push(rec);
+  const head = tbFmtTs(rec.ts);
+  const pushLine = (text, cls) => tbAppendLine((head ? "[" + head + "] " : "") + text, cls);
+  // 文本增量累积成一行（不刷屏）；thinking 不展示
+  if (rec.kind === "event" && rec.ev &&
+      (rec.ev.type === "text_delta" || rec.ev.type === "thinking_delta")) {
+    if (rec.ev.type === "thinking_delta") return;
+    if (!TB.pendingSay) TB.pendingSay = pushLine("天枢：", "say");
+    if (TB.pendingSay) TB.pendingSay.textContent += String(rec.ev.text || "");
+    return;
+  }
+  TB.pendingSay = null;
+  if (rec.kind === "run_start") {
+    pushLine("▶ 开始执行（任务 " + (rec.task_id || "—") + "）", "dim");
+    return;
+  }
+  if (rec.kind === "run_end") {
+    const ts = rec.task_state || (TB.verdicts[rec.run] && TB.verdicts[rec.run].task_state) || "";
+    if (rec.ok) {
+      pushLine(ts === "failed" ? "■ 执行结束（退出码 0，但任务结果失败）" : "■ 执行结束（退出码 0）",
+               ts === "failed" ? "err" : "ok");
+    } else if (ts === "success_with_tool_error") {
+      pushLine("■ 执行结束（退出码 " + rec.exit_code + "·任务已完成，过程中有工具报错）", "ok");
+    } else {
+      pushLine("■ 执行异常结束（退出码 " + rec.exit_code + "）", "err");
+    }
+    return;
+  }
+  if (rec.kind === "stderr") { pushLine(rec.text || "", "dim"); return; }
+  if (rec.kind === "verdict") {
+    TB.verdicts[rec.run] = rec;
+    if (rec.task_state === "success_with_tool_error") {
+      const info = TB.resultLines[rec.run];
+      if (info) {
+        info.row.classList.remove("err");
+        info.row.classList.add("ok");
+        info.text.textContent = (head ? "[" + head + "] " : "")
+          + "✅ 任务已完成（过程中有工具报错：" + info.msg + "）";
+      } else {
+        pushLine("✅ 任务已完成（过程中有工具报错）", "ok");
+      }
+    }
+    return;
+  }
+  if (rec.kind !== "event" || !rec.ev) return;
+  const ev = rec.ev;
+  switch (ev.type) {
+    case "system":
+      if (ev.subtype === "init") pushLine(`会话启动（模型 ${ev.model || "?"}，工作目录 ${ev.cwd || "?"}）`, "dim");
+      break;
+    case "phase":
+      pushLine("阶段：" + (ev.phase || "") + (ev.tool ? " · " + ev.tool : ""), "dim");
+      break;
+    case "tool_use":
+      pushLine("🔧 调用工具 " + (ev.name || "?") + tbArgsBrief(ev.input), "tool");
+      break;
+    case "tool_result":
+      if (ev.isError) pushLine("✗ 工具失败 " + (ev.name || "") + "：" + String(ev.result || "").slice(0, 240), "err");
+      break;
+    case "error":
+      pushLine("✗ 错误：" + String(ev.error || "").slice(0, 300), "err");
+      break;
+    case "result": {
+      const isErr = !!ev.is_error;
+      const msg = String(ev.result || "").slice(0, 300);
+      const t = pushLine(isErr
+        ? "❌ 执行失败：" + msg
+        : "✅ 执行完成" + (ev.result ? "：" + String(ev.result).slice(0, 200) : ""),
+        isErr ? "err" : "ok");
+      if (isErr && t) TB.resultLines[rec.run] = { row: t.parentElement, text: t, msg };
+      break;
+    }
+    case "worker":
+      pushLine("子任务 " + (ev.status || "") + (ev.objective ? "：" + String(ev.objective).slice(0, 100) : ""), "dim");
+      break;
+    default: break;
+  }
+}
+
+async function loadTaskBridge() {
+  const r = await API.taskbridge_status();
+  if (!r || !r.ok) return;
+  TB.providers = r.providers || [];
+  TB.defaultProvider = r.default_provider || "";
+  TB.defaultModel = r.default_model || "";
+  TB.running = !!r.running;
+  TB.chat = r.chat || {};
+  const cb = $("#cbTaskBridge");
+  if (cb) cb.checked = !!r.enabled;
+  $("#tbVersion").textContent = r.installed ? ("tianshu-tui v" + (r.version || "?")) : "未安装";
+  $("#tbCliHint").textContent = r.installed ? (r.rivet || "") : "未检测到 rivet 命令";
+  $("#tbInstallRow").hidden = !!r.installed;
+  const ap = r.approval || "";
+  $("#tbApproval").textContent = ap
+    ? (ap === "dangerously-skip-permissions" ? "全自动（dangerously-skip-permissions）" : ap) : "—";
+  const defP = (TB.providers || []).find((p) => p.is_default);
+  let state = "还没配置天枢模型——在下面选择供应商、模型并填写 API Key";
+  if (r.installed && TB.defaultModel && defP && defP.key_set) {
+    state = "已就绪：" + r.default_provider + " · " + TB.defaultModel;
+  } else if (r.installed && TB.defaultModel) {
+    state = "已选模型 " + r.default_model + "，但供应商 Key 还没配置";
+  } else if (!r.installed) {
+    state = "先安装天枢 CLI，再配置模型";
+  }
+  $("#tbConfigState").textContent = state;
+  tbRenderProviderSelect();
+  resetTaskStreamDom(r.events || []);
+}
+
+$("#tbProvider").addEventListener("change", () => tbSyncProviderUi());
+$("#tbModel").addEventListener("change", () => { tbSyncVisionCheckbox(); tbRenderVisionHint(); });
+$("#tbVisionChk").addEventListener("change", () => tbRenderVisionHint());
+$("#tbCustomModel").addEventListener("input", () => tbRenderVisionHint());
+$("#btnTbSave").addEventListener("click", async (e) => {
+  const sel = $("#tbProvider");
+  const isCustom = sel.value === "__custom__";
+  let provider = sel.value;
+  let baseUrl = "";
+  let model = $("#tbModel").value;
+  if (isCustom) {
+    provider = $("#tbCustomName").value.trim().toLowerCase();
+    baseUrl = $("#tbBaseUrl").value.trim();
+    model = $("#tbCustomModel").value.trim();
+    if (!provider) { toast("请填写自定义供应商名称（小写英文）", "err"); return; }
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(provider)) { toast("供应商名称只能用小写字母、数字、- 和 _", "err"); return; }
+    if (!baseUrl) { toast("请填写 OpenAI 兼容端点地址", "err"); return; }
+  }
+  if (!provider) { toast("请选择模型供应商", "err"); return; }
+  if (!model) { toast("请选择或填写模型", "err"); return; }
+  const apiKey = $("#tbApiKey").value.trim();
+  const vision = !!($("#tbVisionChk") && $("#tbVisionChk").checked);
+  await withBusy(e.currentTarget, async () => {
+    const r = await API.taskbridge_save_provider(provider, apiKey, model, baseUrl, isCustom, vision);
+    if (!r || !r.ok) { toast((r && r.error) || "保存失败", "err"); return; }
+    toast(r.message || "天枢配置已保存 ✓", "ok");
+    $("#tbApiKey").value = "";
+    await loadTaskBridge();
+    // 保存后切回刚配置的供应商，避免停在自定义表单上看不到已保存的模型/识图标记
+    const psel = $("#tbProvider");
+    if (psel && [...psel.options].some((o) => o.value === provider)) {
+      psel.value = provider;
+      tbSyncProviderUi();
+      const msel = $("#tbModel");
+      if (msel && [...msel.options].some((o) => o.value === model)) msel.value = model;
+      tbSyncVisionCheckbox();
+      tbRenderVisionHint();
+    }
+  });
+});
+$("#btnTbUseChat").addEventListener("click", async (e) => {
+  await withBusy(e.currentTarget, async () => {
+    const r = await API.taskbridge_use_chat_config();
+    if (!r || !r.ok) { toast((r && r.error) || "带入失败", "err"); return; }
+    toast(r.message || "已使用小漓聊天模型配置 ✓", "ok");
+    await loadTaskBridge();
+  });
+});
+$("#btnTbOpenCli").addEventListener("click", async () => {
+  const r = await API.tianshu_guide_open();
+  if (!r || !r.ok) { toast((r && r.detail) || "打开失败——请手动打开命令行输入 rivet", "err"); return; }
+  toast("已打开天枢 CLI 窗口（仅手动配置用；小漓任务走无头执行，不需要窗口）", "ok");
+});
+$("#btnTbCheckCli").addEventListener("click", async (e) => {
+  await withBusy(e.currentTarget, async () => {
+    const r = await API.taskbridge_check_update();
+    if (!r || !r.ok) { toast((r && r.error) || "检查更新失败", "err"); return; }
+    if (r.newer) {
+      $("#tbUpdateNote").textContent = `发现新版本 v${r.latest}（当前 v${r.current}）`;
+      $("#btnTbUpdateCli").hidden = false;
+      toast(`天枢 CLI 有新版本 v${r.latest}`, "ok");
+    } else {
+      $("#tbUpdateNote").textContent = `已是最新（v${r.current}${r.latest ? "，npm 最新 v" + r.latest : ""}）`;
+      $("#btnTbUpdateCli").hidden = true;
+      toast("天枢 CLI 已是最新版本", "ok");
+    }
+  });
+});
+$("#btnTbUpdateCli").addEventListener("click", async () => {
+  const ok = await confirmModal("更新天枢 CLI",
+    "将运行 npm install -g tianshu-tui 更新到最新版（约 1-3 分钟），进度显示在卡片上。继续？");
+  if (!ok) return;
+  const r = await API.taskbridge_install_update();
+  if (!r || !r.ok) { toast((r && r.error) || "更新启动失败", "err"); return; }
+  $("#tbInstallBar").hidden = false;
+  toast("开始更新天枢 CLI…", "ok");
+});
+$("#btnTbInstall").addEventListener("click", async () => {
+  const ok = await confirmModal("安装天枢 CLI",
+    "将运行 npm install -g tianshu-tui 安装天枢 CLI（需已安装 Node.js），首次约 1-3 分钟。继续？");
+  if (!ok) return;
+  const r = await API.install_tianshu();
+  if (!r || !r.ok) { toast((r && r.error) || "安装任务启动失败", "err"); return; }
+  $("#tbInstallBar").hidden = false;
+  toast("开始安装天枢 CLI…", "ok");
+});
+
 function drawTrend(calls, dayLabels) {
   const svg = $("#trendChart");
   if (!svg || !calls?.length) return;
@@ -2173,11 +2571,11 @@ async function saveFilesDir() {
   return r;
 }
 $("#btnPickPrompt").addEventListener("click", async () => {
-  const r = await API.pick_file("选择首轮提示词文件",
+  const r = await API.pick_file("选择任务桥指令文件",
     ["文本文件 (*.txt;*.md)", "所有文件 (*.*)"]);
   if (r.canceled || !r.path) return;
   const sv = await API.save_config({ first_prompt_path: r.path });
-  if (sv.ok) { S.misc.first_prompt_path = r.path; $("#edFirstPrompt").textContent = r.path; toast("首轮提示词文件已设置 ✓", "ok"); }
+  if (sv.ok) { S.misc.first_prompt_path = r.path; $("#edFirstPrompt").textContent = r.path; toast("任务桥指令文件已设置 ✓", "ok"); }
 });
 $("#btnClearPrompt").addEventListener("click", async () => {
   const sv = await API.save_config({ first_prompt_path: "" });
@@ -2190,16 +2588,18 @@ $("#btnOpenTasks").addEventListener("click", () => {
 $("#cbTaskBridge").addEventListener("change", async (e) => {
   const r = await API.save_config({ task_enabled: e.target.checked });
   if (!r.ok) { toast("保存失败", "err"); return; }
-  /* 环境卡跟着开关显隐（天枢 CLI / 首轮提示词只服务任务桥） */
+  /* 环境卡跟着开关显隐（天枢 CLI / 任务桥指令只服务任务桥） */
   if (S.misc) S.misc.task_enabled = e.target.checked;
   $("#envTianshu").hidden = !e.target.checked;
   $("#envPrompt").hidden = !e.target.checked;
   if (!e.target.checked) { toast("任务桥已关闭（模型看不到任务工具）", "ok"); return; }
-  // 首次开启（天枢还没配置过）→ 走一次性配置引导：CLI 安装/打开 + API key 配置
-  const info = await API.tianshu_guide_info();
-  if (info && info.ok && info.guided) { toast("任务桥已开启（热生效）", "ok"); return; }
-  toast("任务桥已开启——先完成一次天枢配置（会自动唤起 CLI）", "ok");
-  openTianshuGuide();
+  // 开启即检查天枢是否配好（供应商+Key+模型）——没配好提示到下方配置区
+  const st = await API.taskbridge_status();
+  const defP = ((st && st.providers) || []).find((p) => p.is_default);
+  const ready = !!(st && st.ok && st.installed && st.default_model && defP && defP.key_set);
+  if (!ready) toast("任务桥已开启——请在下方选好天枢的模型供应商、模型并填写 API Key", "warn");
+  else toast("任务桥已开启（热生效）", "ok");
+  if (typeof loadTaskBridge === "function") loadTaskBridge();
 });
 $("#cbWebSearch").addEventListener("change", async (e) => {
   const r = await API.save_config({ web_search_enabled: e.target.checked });
@@ -3446,10 +3846,11 @@ async function openTianshuGuide() {
         : "天枢 CLI 可用。点「① 打开天枢 CLI」，在弹出的窗口里完成配置：选模型 → 输 API key → 回车确认。")
     : "未检测到天枢 CLI（需要 Node.js）。点「一键安装天枢」自动安装（npm install -g tianshu-tui）。";
 }
-$("#btnTianshuGuide").addEventListener("click", () => openTianshuGuide());
+const btnTianshuGuideOld = $("#btnTianshuGuide");
+if (btnTianshuGuideOld) btnTianshuGuideOld.addEventListener("click", () => openTianshuGuide());
 $("#tgLater").addEventListener("click", () => {
   closeModal();
-  toast("任务桥保持开启；天枢没配好前，任务会被投递但没人处理——随时可到「设置 → 任务桥 → 天枢配置引导」补配置", "warn");
+  toast("任务桥保持开启；天枢没配好前，任务会被投递但没人处理——随时可到「任务」页配置天枢供应商和 API Key", "warn");
 });
 
 $("#tgInstall").addEventListener("click", async () => {
@@ -3501,6 +3902,8 @@ onPush((evt, p) => {
     onStickerRetag(p);
   } else if (evt === "activity") {
     if (p.items?.length) addActivityItems(p.items);
+  } else if (evt === "task_stream") {
+    if (typeof handleTaskStreamPush === "function") handleTaskStreamPush(p.items || []);
   }
 });
 

@@ -41,6 +41,9 @@ logger = logging.getLogger("xiaoli")
 REMOTE_EXCLUDED = frozenset({
     "quit_app", "win_hide", "pick_folder", "pick_file", "import_wallpaper",
     "reveal_path", "install_tianshu",
+    # 任务桥配置写入（API key / 供应商 / 安装更新）只允许桌面端操作
+    "taskbridge_save_provider", "taskbridge_use_chat_config",
+    "taskbridge_install_update",
     "stop", "start_push_loop", "push", "notify", "bind_window", "bind_tray",
     # 扩展工具的写/删/执行/密钥操作不进远程面（敏感操作不可远程调用）：
     # manifest 增删改、测试执行（= 触发任意 HTTP/脚本）、密钥写入都只在

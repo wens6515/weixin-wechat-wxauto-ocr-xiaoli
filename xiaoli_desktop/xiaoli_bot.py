@@ -203,17 +203,33 @@ class AgentBot(WeChatBot):
             from xiaoli_app import config_store as _cs
             self.tasks_dir = _cs.default_tasks_dir()
             os.makedirs(self.tasks_dir, exist_ok=True)
-        # 首轮提示词引导天枢读 tasks_dir\README.md：首次生成协议文档（已存在不覆盖）
+        # 任务桥协议文件：README.md（协议文档，已存在不覆盖）+ .rivet.md
+        # （项目指令——无头模式每次执行自动注入，替代旧「首轮提示词粘贴窗口」）
         try:
             from xiaoli_app import setup as _setup
             _setup.ensure_bridge_readme(self.tasks_dir)
+            _setup.ensure_bridge_instructions(self.tasks_dir, {
+                "tasks_dir": self.tasks_dir,
+                "tianshu_trigger_command": self.tianshu_trigger_command,
+                "first_prompt_path": cfg.get("first_prompt_path", ""),
+            })
         except Exception as e:
-            logger.warning(f"[AgentBot] 生成任务桥 README 失败: {e}")
+            logger.warning(f"[AgentBot] 生成任务桥协议文件失败: {e}")
         # 全自动模式由首启一次性引导的 /yes 保证（持久化，重启后仍生效，
         # 见 run_first_run_guide）——不再配置 config 级 YOLO（旧机制：
         # rivet config set-approval 只影响下次启动，且 /yes 已覆盖此需求）。
         # 是否暂停消息监听由 has_active_tasks 每次实时判断，不保存粘滞状态
         self._pending_files = {}  # chat_name -> {sender} 群聊文件等待用户指令
+        # 天枢无头执行运行态：任务投递后后台跑 rivet -p（不弹窗/不置前/不碰剪贴板）；
+        # 同一时刻只跑一个进程，期间又投递的任务记 _tianshu_respawn 本轮结束后续跑
+        self._tianshu_proc = None
+        self._tianshu_run = None
+        self._tianshu_respawn = False
+        try:
+            self.tianshu_headless_max_turns = max(
+                1, int(cfg.get("tianshu_headless_max_turns", 200) or 200))
+        except (TypeError, ValueError):
+            self.tianshu_headless_max_turns = 200
         # 占位回复计数（_pending_placeholders）由基类 WeChatBot 提供（基类
         # __init__ 初始化；placeholder 发送 +1 / 实质回复归零，按 chat_name 隔离）
         # 失败退避：处理未产出回复（红圈滞留）的会话先等 8s，连续失败按
@@ -576,37 +592,98 @@ class AgentBot(WeChatBot):
         except Exception:
             pass
         self._send_text("收到任务啦，正在处理中，稍等一下哦～", chat_name, placeholder=True)
-        # 唤起天枢：统一走 resolve_cli_window——tianshu_window_title 可能被
-        # 旧版本污染为桌面端「天枢 · Tianshu」，直接 send 会激活桌面端窗口。
-        # resolve 三级定位（手动配置→CLI 特征→启动后新增窗口），含桌面端排除。
+        # 唤起天枢：无头模式后台跑 `rivet -p <指令> --stream-json`（cwd=tasks_dir，
+        # 不找窗口、不置前、不碰剪贴板）；事件流落 task_stream.jsonl 供任务页
+        # 「执行实况」查看，微信侧进度仍走任务目录 progress.json / result.json。
         try:
-            from xiaoli_app import setup as _setup
-            # tianshu_workdir 必须传入——第 3 级自动启动 CLI 时 launch_tianshu 用它
-            # 决定 cwd，缺失会落入 ~ 而非用户配置的工作目录。
-            title, detail = _setup.resolve_cli_window({
-                "tianshu_window_title": self.tianshu_window_title,
-                "tianshu_workdir": getattr(self, "tianshu_workdir", ""),
-                "tasks_dir": getattr(self, "tasks_dir", ""),  # launch cwd 优先用户选的工作间
-            })
-            if not title:
-                logger.warning(f"[天枢] 未定位到 CLI 窗口（{detail}），任务已投递但未唤起")
-                self._activity("issue", "未找到天枢 CLI 窗口", chat=chat_name,
-                               summary="任务已投递但未唤起天枢，请检查天枢配置",
-                               reason="tianshu_window_missing")
-                return True
-            # 全自动模式由首启一次性引导的 /yes 保证（持久化，重启后仍生效，
-            # 见 run_first_run_guide）——这里不再会话内切 YOLO（旧机制：
-            # /permission yolo confirm 每次投递都要重发）。直接发触发指令。
-            ok = send_trigger_to_window(title, self.tianshu_trigger_command, hold=2.0)
+            ok, detail = self._launch_tianshu_headless(task_id)
             if not ok:
-                logger.error(f"[天枢] 唤起窗口失败: {title}，任务 {task_id} 保留在 {os.path.join(self.tasks_dir, task_id)}")
-                self._send_text("天枢窗口没找到，不过任务已经记下了，处理完我会把结果发给你～", chat_name, placeholder=True)
-                self._activity("issue", "唤起天枢窗口失败", chat=chat_name,
-                               summary=f"任务 {task_id} 已投递，保留在任务目录待处理",
-                               reason="tianshu_trigger_failed")
+                logger.warning(f"[天枢] 无头执行未启动（{detail}），任务已投递但待处理")
+                self._activity("issue", "天枢 CLI 未就绪", chat=chat_name,
+                               summary=f"任务 {task_id} 已投递，等待处理",
+                               reason="tianshu_headless_missing")
+                self._send_text("天枢 CLI 还没准备好，不过任务已经记下了，配置好后我再处理～",
+                                chat_name, placeholder=True)
         except Exception as e:
             logger.error(f"[天枢] 唤起异常: {e}，任务已投递")
         return True
+
+    def _launch_tianshu_headless(self, task_id=None):
+        """后台无头启动天枢 CLI（rivet -p … --stream-json）。返回 (ok, detail)。
+
+        不弹窗、不抢焦点、不碰剪贴板：cwd=tasks_dir 即天枢的工作区（项目指令
+        .rivet.md / README.md / 任务目录都在这里）。已有进程在跑时只记待续标记
+        （当前任务结束后如仍有待处理任务自动续跑）。"""
+        from xiaoli_app import task_stream, tianshu_cli
+        rivet = tianshu_cli.find_rivet()
+        if not rivet:
+            return False, "未找到 rivet 命令（npm install -g tianshu-tui）"
+        tasks_dir = str(getattr(self, "tasks_dir", "") or "").strip()
+        if not tasks_dir:
+            return False, "任务目录未配置"
+        try:
+            os.makedirs(tasks_dir, exist_ok=True)
+        except OSError as e:
+            return False, f"任务目录不可用：{e}"
+        proc = getattr(self, "_tianshu_proc", None)
+        if proc is not None and proc.poll() is None:
+            self._tianshu_respawn = True
+            logger.info(f"[天枢] 已有无头进程在运行，任务 {task_id or '-'} 等本轮结束后续跑")
+            return True, "已在运行"
+        prompt = str(getattr(self, "tianshu_trigger_command", "") or "").strip() or "开始处理"
+        max_turns = int(getattr(self, "tianshu_headless_max_turns", 200) or 200)
+
+        def _done(run_id, code):
+            run = getattr(self, "_tianshu_run", None)
+            verdict = None
+            if run is not None and getattr(run, "run_id", None) == run_id:
+                verdict = getattr(run, "verdict", None)
+                self._tianshu_proc = None
+                self._tianshu_run = None
+            # 退出码非 0 但 result.json 为 success（天枢一错全错假失败）：
+            # 回执记 ok 而非 issue
+            resolved = bool(isinstance(verdict, dict)
+                            and verdict.get("resolved_ok"))
+            tid = (verdict or {}).get("task_id") if isinstance(verdict, dict) else ""
+            tid = tid or task_id or "-"
+            try:
+                if code == 0:
+                    self._activity("ok", "天枢任务进程结束",
+                                   summary=f"退出码 0（任务 {tid}）",
+                                   reason="tianshu_headless_done")
+                elif resolved:
+                    self._activity("ok", "任务已完成（过程中有工具报错）",
+                                   summary=f"退出码 {code}，任务结果成功（任务 {tid}）",
+                                   reason="tianshu_headless_done")
+                else:
+                    self._activity("issue", "天枢任务进程结束",
+                                   summary=f"退出码 {code}（任务 {tid}）",
+                                   reason="tianshu_headless_done")
+            except Exception:
+                pass
+            if getattr(self, "_tianshu_respawn", False):
+                self._tianshu_respawn = False
+                try:
+                    time.sleep(1.0)
+                    if has_active_tasks(self.tasks_dir):
+                        self._launch_tianshu_headless("pending")
+                except Exception as e:
+                    logger.warning(f"[天枢] 续跑失败: {e}")
+
+        try:
+            run = task_stream.HeadlessRun(
+                rivet, tasks_dir, prompt,
+                store=task_stream.TaskStreamStore(),
+                task_id=str(task_id or ""),
+                max_turns=max_turns,
+                on_done=_done,
+            ).start()
+        except Exception as e:
+            logger.error(f"[天枢] 无头启动失败: {e}")
+            return False, f"启动失败：{e}"
+        self._tianshu_proc = run.proc
+        self._tianshu_run = run
+        return True, f"run={run.run_id}"
 
     def _send_file(self, fpath, chat):
         """文件发送入口：按 send_mode 分派——background（默认，后台剪贴板

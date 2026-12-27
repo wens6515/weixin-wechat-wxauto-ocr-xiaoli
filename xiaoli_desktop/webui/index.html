@@ -234,9 +234,9 @@
                 <div class="install-bar" id="installBar" hidden><span></span></div>
               </div>
               <div class="glass env-card" id="envPrompt">
-                <div class="env-head"><svg class="ic"><use href="#i-send"/></svg><span>首轮提示词</span><span class="env-dot"></span></div>
+                <div class="env-head"><svg class="ic"><use href="#i-send"/></svg><span>任务桥指令</span><span class="env-dot"></span></div>
                 <p class="env-detail" id="envPromptDetail">正在检测…</p>
-                <button class="mini-btn ghost" id="btnSendPrompt">重发一次</button>
+                <button class="mini-btn ghost" id="btnSendPrompt">更新指令文件</button>
               </div>
             </div>
 
@@ -372,9 +372,70 @@
       <!-- ================= 任务页 ================= -->
       <section class="page" data-page="tasks">
         <h1 class="page-title">任务桥</h1>
+
+        <div class="glass sec-card" id="sec-taskbridge">
+          <div class="card-title"><svg class="ic"><use href="#i-bridge"/></svg>任务桥
+            <span class="title-hint">任务请求 → 天枢 CLI 无头执行（不弹窗口、不抢焦点）→ 成果自动回传微信</span></div>
+          <div class="feat-row slim">
+            <div class="feat-text"><b>启用任务桥</b><small>关闭 = 模型看不到任务工具；开启后先在下方配好天枢的模型供应商与 API Key</small></div>
+            <label class="switch"><input type="checkbox" id="cbTaskBridge"><span class="track"></span></label>
+          </div>
+          <div class="dir-row"><span class="dir-k">任务目录</span><code id="taskDirHint"></code>
+            <button class="mini-btn ghost" id="btnOpenTasks"><svg class="ic"><use href="#i-ext"/></svg>打开目录</button></div>
+        </div>
+
+        <div class="glass sec-card" id="sec-tbconfig">
+          <div class="card-title"><svg class="ic"><use href="#i-cpu"/></svg>天枢模型配置
+            <span class="title-hint" id="tbConfigState">正在读取天枢配置…</span></div>
+          <div class="form-grid">
+            <label class="form-item"><span>模型供应商</span><select id="tbProvider"></select></label>
+            <label class="form-item"><span>模型</span>
+              <select id="tbModel"></select>
+              <input id="tbCustomModel" type="text" placeholder="模型 ID（如 deepseek-v4-flash）" hidden>
+            </label>
+          </div>
+          <div class="form-grid" id="tbCustomRow" hidden>
+            <label class="form-item"><span>自定义供应商名称（小写英文）</span><input id="tbCustomName" type="text" placeholder="my-provider"></label>
+            <label class="form-item"><span>端点地址（OpenAI 兼容）</span><input id="tbBaseUrl" type="text" placeholder="https://api.example.com/v1"></label>
+          </div>
+          <div class="form-grid">
+            <label class="form-item grow"><span>API Key（留空 = 沿用该供应商已保存的 Key）</span><input id="tbApiKey" type="password" placeholder="sk-…" autocomplete="off"></label>
+          </div>
+          <div class="tb-vision-row">
+            <label><input type="checkbox" id="tbVisionChk"> 该模型支持看图（多模态）</label>
+          </div>
+          <p class="title-hint" id="tbVisionHint" style="margin-top:4px"></p>
+          <div class="editor-actions">
+            <button class="mini-btn" id="btnTbSave"><svg class="ic"><use href="#i-check"/></svg>保存配置</button>
+            <button class="mini-btn ghost" id="btnTbUseChat">使用小漓的聊天模型配置</button>
+            <button class="mini-btn ghost" id="btnTbOpenCli"><svg class="ic"><use href="#i-terminal"/></svg>打开天枢 CLI（高级）</button>
+          </div>
+          <p class="title-hint" id="tbChatHint" style="margin-top:8px"></p>
+        </div>
+
+        <div class="glass sec-card" id="sec-tbcli">
+          <div class="card-title"><svg class="ic"><use href="#i-terminal"/></svg>天枢 CLI
+            <span class="title-hint" id="tbCliHint"></span>
+            <button class="mini-btn ghost" id="btnTbCheckCli" style="margin-left:auto"><svg class="ic"><use href="#i-refresh"/></svg>检查更新</button>
+            <button class="mini-btn" id="btnTbUpdateCli" hidden><svg class="ic"><use href="#i-download"/></svg>更新 CLI</button>
+          </div>
+          <div class="install-bar" id="tbInstallBar" hidden><span></span></div>
+          <div class="dir-row"><span class="dir-k">当前版本</span><code id="tbVersion">—</code><span class="dir-note" id="tbUpdateNote"></span></div>
+          <div class="dir-row"><span class="dir-k">审批档位</span><code id="tbApproval">—</code><span class="dir-note">全自动（dangerously-skip-permissions）= 免审批无人值守，写边界沙箱仍在</span></div>
+          <div class="editor-actions" id="tbInstallRow" hidden>
+            <button class="mini-btn" id="btnTbInstall"><svg class="ic"><use href="#i-download"/></svg>一键安装天枢 CLI</button>
+            <span class="title-hint">需已安装 Node.js（npm install -g tianshu-tui）</span>
+          </div>
+        </div>
+
+        <div class="glass sec-card" id="sec-tbstream">
+          <div class="card-title"><svg class="ic"><use href="#i-send"/></svg>执行实况
+            <span class="title-hint" id="taskStreamState">空闲</span></div>
+          <div class="task-stream" id="taskStreamBody"></div>
+        </div>
+
         <div class="glass sec-card">
-          <div class="card-title"><svg class="ic"><use href="#i-bridge"/></svg>任务流转
-            <span class="title-hint" id="taskDirHint"></span>
+          <div class="card-title"><svg class="ic"><use href="#i-file"/></svg>任务流转
             <button class="mini-btn ghost" id="btnTaskRefresh" style="margin-left:auto"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
           <div class="sum-grid" style="margin:14px 0">
             <div class="glass sum-card"><span class="sum-k">天枢处理中</span><span class="sum-v baloo" id="taskWaiting">—</span></div>
@@ -645,7 +706,7 @@
           <div class="dir-row"><span class="dir-k">微信接收目录</span><code id="edFiles"></code>
             <button class="mini-btn ghost" id="btnPickFiles">浏览…</button></div>
           <div class="dir-row"><span class="dir-k">天枢工作目录</span><code id="edTianshuWorkdir"></code><span class="dir-note">随任务目录自动跟随</span></div>
-          <div class="dir-row"><span class="dir-k">首轮提示词</span><code id="edFirstPrompt"></code>
+          <div class="dir-row"><span class="dir-k">任务桥指令文件</span><code id="edFirstPrompt"></code>
             <button class="mini-btn ghost" id="btnPickPrompt">选择文件…</button><button class="mini-btn ghost" id="btnClearPrompt">恢复内置</button></div>
         </div>
 
@@ -666,16 +727,6 @@
           <div class="form-grid">
             <label class="form-item grow"><span>微信名称（群里 @ 这个称呼认小漓，也是小漓的自称；改完立即生效，不用重启）</span><input id="edNickname" type="text" maxlength="32" placeholder="小漓"></label>
           </div>
-        </div>
-
-        <!-- 任务桥 -->
-        <div class="glass sec-card" id="sec-bridge" data-group="system">
-          <div class="card-title"><svg class="ic"><use href="#i-bridge"/></svg>任务桥</div>
-          <div class="feat-row slim">
-            <div class="feat-text"><b>启用任务桥</b><small>识别任务请求 → 投递天枢 CLI → 成果文件自动回传微信（关闭 = 模型看不到任务工具）</small></div>
-            <label class="switch"><input type="checkbox" id="cbTaskBridge"><span class="track"></span></label>
-          </div>
-          <div class="editor-actions"><button class="mini-btn ghost" id="btnOpenTasks"><svg class="ic"><use href="#i-ext"/></svg>打开任务目录</button><button class="mini-btn ghost" id="btnTianshuGuide"><svg class="ic"><use href="#i-terminal"/></svg>天枢配置引导</button></div>
         </div>
 
         <!-- 联网搜索 -->
@@ -1312,7 +1363,7 @@
       <button class="mini-btn" id="tgOpen">① 打开天枢 CLI</button>
       <button class="mini-btn" id="tgDone"><svg class="ic"><use href="#i-check"/></svg>② 我已配置完成</button>
     </div>
-    <p class="calib-legend" style="margin-top:10px">配置一次即可，之后小漓投递任务时会自动唤起天枢（全自动模式）。也可稍后到「设置 → 任务桥 → 天枢配置引导」重跑。</p>
+    <p class="calib-legend" style="margin-top:10px">配置一次即可——之后任务桥会在后台无头运行天枢（不弹窗口、不抢焦点）。推荐直接到「任务」页选供应商 / 模型 / 填 API Key 或一键使用小漓聊天配置。</p>
   </div>
 
   <!-- 回复风格纪律库管理 -->

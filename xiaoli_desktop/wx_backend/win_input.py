@@ -38,7 +38,10 @@ _u32.IsWindow.argtypes = [wt.HWND]
 _u32.IsWindow.restype = wt.BOOL
 _u32.WindowFromPoint.argtypes = [wt.POINT]
 _u32.WindowFromPoint.restype = wt.HWND
-_u32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+# 第二参用 c_int（不是 wt.UINT/c_ulong）：ctypes.windll.user32 全进程共享原型表，
+# uiautomation 的 GetAncestor(handle, c_int(flag)) 传 c_int 实例，argtypes 为 c_ulong
+# 时会被拒（ctypes.ArgumentError: 'c_long' object ...）→ 任务桥窗口激活失败。
+_u32.GetAncestor.argtypes = [wt.HWND, ctypes.c_int]
 _u32.GetAncestor.restype = wt.HWND
 
 _u32.keybd_event.argtypes = [wt.BYTE, wt.BYTE, wt.DWORD, ctypes.c_void_p]

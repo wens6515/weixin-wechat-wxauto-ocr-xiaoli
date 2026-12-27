@@ -340,6 +340,8 @@ class BridgeApi:
         self._log_offset = 0        # bot_run.log 增量 tail 位移（字节）
         self._act_offset = 0        # activity.jsonl 增量 tail 位移（字节）
         self._act_buf = b""         # activity tail 未成行的残留字节
+        self._ts_offset = 0         # task_stream.jsonl 增量 tail 位移（字节）
+        self._ts_buf = b""          # task_stream tail 未成行的残留字节
         self._img_cache: dict = {}  # (path, kind) -> (mtime, size, dataURI)
         self._stop = threading.Event()
         self._installing = False
@@ -555,6 +557,12 @@ class BridgeApi:
                         self.push("activity", {"items": acts})
                 except Exception:
                     pass
+                try:
+                    stream_items = self._tail_task_stream()
+                    if stream_items:
+                        self.push("task_stream", {"items": stream_items})
+                except Exception:
+                    pass
                 self.push("tick", payload)
             except Exception:
                 pass
@@ -624,6 +632,38 @@ class BridgeApi:
             if isinstance(rec, dict):
                 items.append(rec)
         return items[-200:]
+
+    def _tail_task_stream(self) -> list:
+        """按字节位移读 task_stream.jsonl 新增行（天枢无头执行实况流）。"""
+        from xiaoli_app.task_stream import default_stream_path
+        p = default_stream_path()
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            return []
+        if size < self._ts_offset:       # 文件被清空/裁剪 → 从头读
+            self._ts_offset = 0
+            self._ts_buf = b""
+        if size == self._ts_offset:
+            return []
+        with open(p, "rb") as f:
+            f.seek(self._ts_offset)
+            chunk = f.read()
+        self._ts_offset += len(chunk)
+        lines = (self._ts_buf + chunk).split(b"\n")
+        self._ts_buf = lines.pop() if lines else b""
+        items = []
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(rec, dict):
+                items.append(rec)
+        return items[-300:]
 
     @_safe
     def activity_list(self, limit: int = 200, issue_only: bool = False) -> dict:
@@ -2009,25 +2049,168 @@ class BridgeApi:
 
     @_safe
     def tianshu_guide_finish(self) -> dict:
-        """用户确认已在 CLI 完成配置：发 /yes（全自动，持久化）→ 关闭 CLI 窗口
-        → 标记 tianshu_guided=True（此后初始化不再引导）。
+        """「配置已完成」：后台 CLI 设全自动审批档（无需窗口/键鼠）→ 标记引导完成。
 
-        这里**只发 /yes 并关窗**（与引导文案承诺一致）。首轮提示词不在这里发：
-        它是任务桥协议说明，归属「引擎初始化完成时后台自动发一次」+ 首页
-        「重发一次」，且本流程紧接着会关窗（进程树被杀），在这里发等于发进一个
-        马上被销毁的会话——真机反馈：用户点「我已配置完成」后看到一大段协议文本
-        被粘贴进刚配好的 CLI，以为程序发错了东西。"""
-        from . import setup
-        title = setup.find_cli_window()
-        if not title:
-            return {"ok": False,
-                    "error": "未检测到天枢 CLI 窗口——请确认 CLI 窗口还开着"
-                             "（已关掉的话点「打开天枢 CLI」重开并完成配置）"}
-        if not setup.send_yes_and_close(title):
-            return {"ok": False, "error": "未能向天枢 CLI 发送 /yes，请重试"}
+        任务桥改为无头执行后不再向 CLI 窗口发 `/yes`：直接调用
+        `rivet config set-approval dangerously-skip-permissions`（幂等，纯命令行）；
+        顺手关掉还开着的 CLI 窗口（不影响无头执行）。"""
+        from xiaoli_app import tianshu_cli
+        ok, detail = tianshu_cli.set_approval("dangerously-skip-permissions")
+        if not ok:
+            return {"ok": False, "error": f"未能设置天枢全自动模式：{detail}"}
+        try:
+            title = setup.find_cli_window()
+            if title:
+                setup.close_window_by_title(title)
+        except Exception:
+            pass
         self.ctx.cfg["tianshu_guided"] = True
         config_store.save_config(self.ctx.cfg, self.ctx.cfg_path)
         return {"ok": True}
+
+    # ---------- 任务桥（无头模式：状态 / 配置 / 更新 / 实况流） ----------
+
+    @staticmethod
+    def _tb_chat_cfg(cfg: dict) -> dict:
+        """给小漓聊天模型映射用的精简视图（不把整个 cfg 传进工具函数）。"""
+        return {
+            "providers": cfg.get("providers") or [],
+            "ai_api_url": cfg.get("ai_api_url") or "",
+            "ai_api_key": cfg.get("ai_api_key") or "",
+            "chat_model": cfg.get("chat_model") or "",
+        }
+
+    @_safe
+    def taskbridge_status(self) -> dict:
+        """任务页状态：任务桥开关 / 天枢 CLI 版本与配置摘要 / 聊天配置映射提示 / 实况流。"""
+        from xiaoli_app import task_stream, tianshu_cli
+        cfg = self.ctx.cfg
+        rivet = tianshu_cli.find_rivet()
+        st = {
+            "ok": True,
+            "enabled": bool(cfg.get("task_enabled")),
+            "tasks_dir": str(cfg.get("tasks_dir") or ""),
+            "installed": bool(rivet),
+            "rivet": rivet or "",
+            "version": "",
+            "default_provider": "",
+            "default_model": "",
+            "approval": "",
+            "providers": [],
+            "chat": tianshu_cli.chat_config_hint(self._tb_chat_cfg(cfg)),
+            "running": False,
+            "events": task_stream.TaskStreamStore().recent(limit=300),
+        }
+        if rivet:
+            try:
+                st["version"] = tianshu_cli.get_version(rivet) or ""
+            except Exception:
+                pass
+            try:
+                summary = tianshu_cli.summarize_config(tianshu_cli.config_show(rivet))
+                for k in ("default_provider", "default_model", "approval", "providers"):
+                    if k in summary:
+                        st[k] = summary[k]
+            except Exception:
+                pass
+        try:
+            eng = getattr(self.ctx, "engine", None)
+            bot = getattr(eng, "bot", None) if eng is not None else None
+            proc = getattr(bot, "_tianshu_proc", None) if bot is not None else None
+            st["running"] = bool(proc is not None and proc.poll() is None)
+        except Exception:
+            pass
+        return st
+
+    @_safe
+    def taskbridge_save_provider(self, provider: str, api_key: str = "",
+                                 model: str = "", base_url: str = "",
+                                 custom: bool = False, vision=None) -> dict:
+        """任务页保存天枢供应商 / Key / 模型：写 rivet 全局配置 + 设全自动审批档。
+
+        vision：模型是否支持看图（前端勾选）——非 None 时把 supportsVision
+        标记同步写进天枢两处配置（config.json + 运行时 provider-keys.json）。
+        """
+        from xiaoli_app import tianshu_cli
+        provider = str(provider or "").strip()
+        model = str(model or "").strip()
+        api_key = str(api_key or "").strip()
+        base_url = str(base_url or "").strip()
+        if not provider:
+            return {"ok": False, "error": "请选择或填写模型供应商"}
+        if not model:
+            return {"ok": False, "error": "请选择模型"}
+        ok, detail = tianshu_cli.apply_provider_config(
+            provider, api_key=api_key or None, model=model,
+            base_url=base_url or None, custom=bool(custom))
+        if not ok:
+            return {"ok": False, "error": detail}
+        a_ok, a_detail = tianshu_cli.set_approval("dangerously-skip-permissions")
+        if not a_ok:
+            return {"ok": False, "error": f"模型已配置，但全自动档设置失败：{a_detail}"}
+        vision_note = ""
+        if vision is not None:
+            v_ok, v_detail = tianshu_cli.set_model_vision(
+                provider, model, bool(vision))
+            if v_ok:
+                vision_note = "；已标记支持看图" if vision else "；已关闭看图标记"
+            else:
+                vision_note = f"；识图标记未写入（{v_detail}）"
+        self.ctx.cfg["tianshu_guided"] = True
+        config_store.save_config(self.ctx.cfg, self.ctx.cfg_path)
+        return {"ok": True,
+                "message": f"天枢已配置：{provider} · {model}（全自动无人值守）{vision_note}"}
+
+    @_safe
+    def taskbridge_use_chat_config(self) -> dict:
+        """一键把「小漓当前聊天用的供应商 + API Key + 模型」映射进天枢配置。"""
+        from xiaoli_app import tianshu_cli
+        ok, detail = tianshu_cli.configure_from_chat(self._tb_chat_cfg(self.ctx.cfg))
+        if not ok:
+            return {"ok": False, "error": detail}
+        a_ok, a_detail = tianshu_cli.set_approval("dangerously-skip-permissions")
+        if not a_ok:
+            return {"ok": False, "error": f"模型已配置，但全自动档设置失败：{a_detail}"}
+        self.ctx.cfg["tianshu_guided"] = True
+        config_store.save_config(self.ctx.cfg, self.ctx.cfg_path)
+        return {"ok": True, "message": detail}
+
+    @_safe
+    def taskbridge_check_update(self) -> dict:
+        """检查天枢 CLI 是否有新版本（本机 rivet 版本 vs npm 最新版）。"""
+        from xiaoli_app import tianshu_cli
+        proxy = str(self.ctx.cfg.get("web_proxy") or "").strip() or None
+        return tianshu_cli.check_update(proxy=proxy)
+
+    @_safe
+    def taskbridge_install_update(self) -> dict:
+        """后台更新天枢 CLI（npm install -g tianshu-tui），进度走 install 事件。"""
+        if self._installing:
+            return {"ok": False, "error": "已有安装任务进行中"}
+        self._installing = True
+
+        def worker():
+            try:
+                self.push("install", {
+                    "pct": 8, "done": False,
+                    "text": "正在更新天枢 CLI（npm install -g tianshu-tui）…"})
+                ok, detail = setup.install_tianshu_cli()
+                if not ok:
+                    self.push("install", {"done": True, "ok": False,
+                                          "error": detail})
+                    return
+                self.push("install", {"pct": 100, "done": False})
+                self.push("install", {"done": True, "ok": True,
+                                      "detail": detail})
+            except Exception as e:
+                self.push("install", {"done": True, "ok": False,
+                                      "error": f"{type(e).__name__}: {e}"})
+            finally:
+                self._installing = False
+
+        threading.Thread(target=worker, daemon=True,
+                         name="xiaoli-tianshu-update").start()
+        return {"ok": True, "started": True}
 
     # ---------- 任务桥（任务页） ----------
 
@@ -2363,43 +2546,34 @@ class BridgeApi:
 
     @_safe
     def send_first_prompt(self) -> dict:
-        """后台发送首轮提示词（定位天枢 CLI 窗口 → 粘贴 → 两次回车）。
-        任务桥关闭时跳过——不唤起天枢也不发（天枢只服务于任务桥）。"""
+        """刷新任务桥指令文件（tasks_dir/.rivet.md）——无头模式下天枢每次执行
+        都会把它当项目上下文自动读入，不再向 CLI 窗口粘贴首轮提示词。
+        任务桥关闭时跳过。返回 dict（ok / updated / skipped / error）。"""
         if getattr(self, "_prompt_running", False):
-            return {"ok": False, "error": "发送已在进行中"}
+            return {"ok": False, "error": "更新已在进行中"}
         if not self.ctx.cfg.get("task_enabled", False):
             self.push("prompt", {"ok": False,
-                                 "message": "任务桥未开启（设置页可开启），已跳过天枢唤起与首轮提示词"})
+                                 "message": "任务桥未开启，已跳过指令文件更新"})
             return {"ok": True, "skipped": True}
         self._prompt_running = True
-
-        def worker():
-            try:
-                cfg = self.ctx.cfg
-                text = setup.build_first_prompt(cfg)
-                fp = (cfg.get("first_prompt_path") or "").strip()
-                if fp and os.path.isfile(fp):
-                    try:
-                        setup.open_first_prompt(fp)
-                    except Exception:
-                        pass
-                title, detail = setup.resolve_cli_window(cfg)
-                if not title:
-                    self.push("prompt", {"ok": False, "message": detail})
-                    return
-                ok = setup.send_prompt_to_tianshu(text, title)
-                self.push("prompt", {"ok": bool(ok),
-                                     "message": "首轮提示词已发送给天枢 ✓"
-                                     if ok else "发送失败（窗口未响应粘贴）"})
-            except Exception as e:
-                self.push("prompt", {"ok": False,
-                                     "message": f"{type(e).__name__}: {e}"})
-            finally:
-                self._prompt_running = False
-
-        threading.Thread(target=worker, daemon=True,
-                         name="xiaoli-prompt").start()
-        return {"ok": True, "started": True}
+        try:
+            cfg = self.ctx.cfg
+            tasks_dir = str(cfg.get("tasks_dir") or "").strip()
+            if not tasks_dir:
+                msg = "任务目录未配置，无法写入任务桥指令文件"
+                self.push("prompt", {"ok": False, "message": msg})
+                return {"ok": False, "error": msg}
+            changed = setup.ensure_bridge_instructions(tasks_dir, cfg)
+            msg = ("任务桥指令文件已更新（.rivet.md，天枢无头执行时自动读取）"
+                   if changed else "任务桥指令文件已是最新（.rivet.md）")
+            self.push("prompt", {"ok": True, "message": msg})
+            return {"ok": True, "updated": bool(changed), "message": msg}
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            self.push("prompt", {"ok": False, "message": msg})
+            return {"ok": False, "error": msg}
+        finally:
+            self._prompt_running = False
 
     # ---------- 首启引导 ----------
 

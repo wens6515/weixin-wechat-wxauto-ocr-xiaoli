@@ -301,7 +301,7 @@ class TestFileTaskNoFileText(unittest.TestCase):
 
 
 class TestPlaceholderFlag(unittest.TestCase):
-    """占位回复接线：占位类发送（'收到任务啦…' / '天枢窗口没找到…'）必须传
+    """占位回复接线：占位类发送（'收到任务啦…' / '天枢 CLI 还没准备好…'）必须传
     placeholder=True（计数 +1），且只发生在 _dispatch_and_notify 这两处。"""
 
     def _dispatch(self, bot, trigger_ok=True):
@@ -309,10 +309,8 @@ class TestPlaceholderFlag(unittest.TestCase):
         bot._send_text = lambda *a, **k: sent.append((a, k))
         with mock.patch("xiaoli_bot.dispatch_task", return_value="T1"), \
              mock.patch("xiaoli_app.config_store.grant_tasks_dir_to_tianshu"), \
-             mock.patch("xiaoli_app.setup.resolve_cli_window",
-                        return_value=("天枢", "")), \
-             mock.patch("xiaoli_bot.send_trigger_to_window",
-                        return_value=trigger_ok):
+             mock.patch.object(bot, "_launch_tianshu_headless",
+                               return_value=(trigger_ok, "run=abc")):
             bot._dispatch_and_notify("小明", "王", "做个网站",
                                      extra={"msg_id": "m1"})
         return sent
@@ -326,8 +324,8 @@ class TestPlaceholderFlag(unittest.TestCase):
                 for a, k in sent),
             f"占位回复必须传 placeholder=True，实际: {sent}")
 
-    def test_window_not_found_placeholder_flag(self):
-        """'天枢窗口没找到，不过任务已经记下了…' 同样传 placeholder=True。"""
+    def test_headless_missing_placeholder_flag(self):
+        """'天枢 CLI 还没准备好，不过任务已经记下了…' 同样传 placeholder=True。"""
         bot = _make_bot()
         sent = self._dispatch(bot, trigger_ok=False)
         self.assertEqual(
