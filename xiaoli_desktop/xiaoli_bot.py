@@ -237,6 +237,11 @@ class AgentBot(WeChatBot):
         # - _chat_is_group：会话 -> 是否群聊（做过的会话才填），主动发起据此
         #   过滤群聊（比名字启发式准）。
         self._group_seen = {}
+        # 私聊 / 群聊仅 @ 的已处理消息游标（与群聊全接收 _group_seen 同款
+        # 签名前缀剥离；不做历史种子、不兜底同文刷屏超屏边界）。
+        self._seen_cursor = {}
+        self._cursor_pending = None   # (chat, new_items) 本轮待提交（处理成功才提交）
+        self._turn_win = None         # 本轮最新 analyze_window 结果（清圈点头像下方用）
         self._chat_is_group = {}
         # 群聊标记落盘缓存（chat_meta.json，与 memory.json 同目录）：权威值
         # 来自标题区括号人数，处理会话时更新；重启后主动发起不必等每个群
@@ -1215,9 +1220,10 @@ class AgentBot(WeChatBot):
         """no_reply 工具分支：模型决定对这条消息保持沉默（不发送任何回复）。
 
         三件必须做的事（漏一件都会出问题）：
-        1. 清红圈：静默 = 全程零点击，微信不会标记已读 → 红圈滞留、8s 退避
-           后无限循环重处理同一条消息（与群聊无 @ 跳过路径同一处理：点一次
-           输入框标记已读）；
+        1. 清红圈：静默 = 零发送，微信不会自己标记已读 → 红圈滞留。统一走
+           _clear_unread：后台发送模式点「最新一条对方消息头像下方」（纯
+           PostMessage，真机验证一次清掉真人消息圈）；剪贴板粘贴旧方案保持
+           「置前微信 + 真实点击输入框」；
         2. 记忆标注：user 消息 + assistant「[已读未回复]」写入历史——下一轮
            模型看得到这条消息出现过且被看过，上下文不断裂；
         3. 占位归零：静默是「实质处理完成」语义，占位计数不清会把 skip_bot
@@ -1227,13 +1233,7 @@ class AgentBot(WeChatBot):
             self._add_history(chat_name, "user", user_text)
         self._add_history(chat_name, "assistant", "[已读未回复]")
         self._pending_placeholders.pop(chat_name, None)
-        mark_read = getattr(getattr(self, "wx", None),
-                            "mark_session_read", None)
-        if mark_read is not None:
-            try:
-                mark_read()
-            except Exception as e:
-                logger.warning(f"[静默] 标记已读失败: {e}")
+        self._clear_unread(win=getattr(self, "_turn_win", None))
         logger.info(f"[静默] {chat_name!r} 模型决定不回复"
                     f"（{str(user_text or '')[:40]!r}）")
         self._activity("skip", "已读未回复（智能静默）", chat=chat_name,
@@ -1678,12 +1678,7 @@ class AgentBot(WeChatBot):
                 # 每日预算闸：超限当天不发起模型调用，但点输入框清红圈——
                 # 不清圈会被 8s 退避无限重处理（与静默路径同一纪律）
                 if self._budget_exhausted():
-                    mark_read = getattr(self.wx, "mark_session_read", None)
-                    if mark_read is not None:
-                        try:
-                            mark_read()
-                        except Exception as e:
-                            logger.warning(f"[预算] 标记已读失败: {e}")
+                    self._clear_unread()
                     logger.info(f"[预算] 今日估算消费已达上限，跳过 {key} 的处理"
                                 "（红圈已清，明天自动恢复）")
                     noted = getattr(self, "_act_budget_noted", None)
@@ -2169,9 +2164,22 @@ class AgentBot(WeChatBot):
         self._activity("ok", "主动发起已发送", chat=chat, summary=text[:80],
                        reason="proactive_sent")
 
+    def _send_parts(self, chat, text):
+        """逐段发送后清该会话的已读游标（bot 气泡出现 → bot_bottom 前移）。"""
+        n = super()._send_parts(chat, text)
+        if n:
+            self._cursor_clear(chat)
+        return n
+
+    def _send_text(self, text, chat, placeholder=False):
+        """发送文本后清该会话的已读游标（占位/兜底直发同样出现 bot 气泡）。"""
+        super()._send_text(text, chat, placeholder=placeholder)
+        self._cursor_clear(chat)
+
     def _after_reply_sent(self, chat, text):
         """模型回复完整发出后的收尾钩子：状态层定量评估（异步小调用）+
         主动追尾登记（到点由主循环评估）。占位/固定文案不经这里。"""
+        self._cursor_clear(chat)  # bot 气泡已出现 → 已读游标使命结束
         try:
             from xiaoli_app.persona_state import schedule_eval
             schedule_eval(self, chat, text)
@@ -2183,6 +2191,20 @@ class AgentBot(WeChatBot):
             logger.debug(f"[追尾] 登记失败: {e}")
 
     def _handle_unread_session(self, entry, switched=False):
+        """未读会话处理入口：包一层游标提交（处理成功才提交，失败下轮重试）。"""
+        self._cursor_pending = None
+        self._turn_win = None
+        try:
+            handled = self._handle_unread_session_inner(entry, switched=switched)
+            if handled and self._cursor_pending:
+                _chat, _items = self._cursor_pending
+                self._cursor_commit(_chat, _items)
+            return handled
+        finally:
+            self._cursor_pending = None
+            self._turn_win = None
+
+    def _handle_unread_session_inner(self, entry, switched=False):
         """处理一个未读会话：窗口边界（bot 最后回复之后的对方消息）+ 分类分发。
 
         entry：红圈几何链路给的是**位置条目** `(x, y)`（switched=True——此刻
@@ -2237,9 +2259,10 @@ class AgentBot(WeChatBot):
         win = self.wx.analyze_window(
             chat_name, skip_bot=self._pending_placeholders.get(chat_name, 0),
             assume_switched=switched)
+        self._turn_win = win
         if not (win.get("has_other") or win.get("has_text") or win.get("has_media")):
             logger.info(f"[跳过] {chat_name or entry} 窗口空（bot 已回复或无对方消息）")
-            self._clear_stale_unread(entry)
+            self._clear_unread(win=win)
             return False
         # 读窗口内对方新消息（get_messages 内部 read_title 会刷新
         # _current_is_group 为本次会话权威值——群聊判定必须在这之后读取，
@@ -2254,8 +2277,9 @@ class AgentBot(WeChatBot):
             win = self.wx.analyze_window(
                 chat_name, skip_bot=self._pending_placeholders.get(chat_name, 0),
                 assume_switched=switched)
+            self._turn_win = win
             if not (win.get("has_other") or win.get("has_text") or win.get("has_media")):
-                self._clear_stale_unread(entry)
+                self._clear_unread(win=win)
                 return False
             window_msgs = _window_msgs(win)
         # 会话身份以标题区读取为准（用户定案）：标题解析出的权威名统一用于
@@ -2281,6 +2305,7 @@ class AgentBot(WeChatBot):
             logger.debug(f"[处理] {chat_name!r} 有 {skip} 条占位回复，按名重算 skip_bot")
             win = self.wx.analyze_window(chat_name, skip_bot=skip,
                                          assume_switched=True)
+            self._turn_win = win
             window_msgs = _window_msgs(win)
         # 群聊判定（本次会话权威值）：联合 OCR 的标题解析已在 _window_msgs
         # 内刷新 _current_is_group（标题不再在 analyze 阶段单独读——事件内
@@ -2295,13 +2320,6 @@ class AgentBot(WeChatBot):
         group_mode = str(
             getattr(self, "group_reply_mode", "mention") or "mention")
         full_group = bool(is_group) and group_mode in ("auto", "hybrid")
-        if not full_group:
-            # include_media 是按配置全局要的（拿权威 is_group 之前就要发
-            # 读取）；非全接收会话把媒体消息剔掉——它们由专用捕获链路处理，
-            # 留在文字候选里会被当成一条「[图片]」文字消息。
-            window_msgs = [
-                m for m in window_msgs
-                if m.type not in (MessageType.IMAGE, MessageType.EMOJI)]
         if full_group:
             # 全接收（auto/hybrid）：整批消息（文字/引用/图片/表情/文件）
             # 一起进模型，逐条入史；发送闸见 _handle_group_batch。
@@ -2309,23 +2327,44 @@ class AgentBot(WeChatBot):
                 chat_name,
                 window_msgs[-1].sender if window_msgs else chat_name,
                 win, window_msgs, group_mode, at_tag)
+        # ---- 已读不再读游标（私聊 / 群聊仅 @）----
+        # 视觉通道没有跨轮消息 id：模型沉默（no_reply 等）时微信里没有 bot
+        # 气泡，bot_bottom 不前移，同一批消息每轮都会被重新读到——旧消息会被
+        # 当新消息重发进模型、重写进历史。这里与群聊全接收同款：按已处理签名
+        # 序列剥掉前缀，只处理新增段；剥完为空 = 红圈滞留/重复扫描 → 清圈回
+        # 监听（不调模型、不写历史）。成功处理才提交（见入口 wrapper）。
+        # 边界与群聊全接收一致：不做同文刷屏超一屏兜底、不做历史种子。
+        items = self._cursor_items(chat_name, window_msgs, win)
+        if items is not None:
+            new_items = self._cursor_peek_new(chat_name, items)
+            if not new_items:
+                logger.info(
+                    f"[跳过] {chat_name} 窗口内只有已处理过的消息（游标剥离后为空）")
+                self._clear_unread(win=win)
+                return True
+            new_tops = {it["top"] for it in new_items}
+            window_msgs = [
+                m for m in window_msgs
+                if getattr(m, "y", None) in new_tops]
+            win = self._cursor_filter_win(win, new_items)
+            self._turn_win = win
+            self._cursor_pending = (chat_name, new_items)
+        # 非全接收会话把媒体消息剔掉——它们由专用捕获链路处理，留在文字
+        # 候选里会被当成一条「[图片]」文字消息。
+        window_msgs = [
+            m for m in window_msgs
+            if m.type not in (MessageType.IMAGE, MessageType.EMOJI)]
         # 群聊 @ 过滤（仅 @ 模式）：只有 @小漓 的消息才处理
         if is_group:
             window_msgs = [m for m in window_msgs if at_tag in m.content]
             if not window_msgs:
                 logger.info(f"[跳过] {chat_name} 群聊消息未 {at_tag}")
                 self._activity("skip", "群聊未 @，已静默", chat=chat_name,
-                               summary="仅 @ 模式不回复；已点击输入框标记已读",
+                               summary="仅 @ 模式不回复；已清红圈",
                                reason="group_not_mentioned")
-                # 无 @ 跳过回复 = 全程零点击，而微信只在会话获得交互时标记
-                # 已读——红圈原样滞留 → 8s 退避后无限循环重处理（其余流程
-                # 发回复时点输入框顺带清圈）。点一次输入框标记已读防循环
-                mark_read = getattr(self.wx, "mark_session_read", None)
-                if mark_read is not None:
-                    try:
-                        mark_read()
-                    except Exception as e:
-                        logger.warning(f"[已读] 标记已读失败: {e}")
+                # 无 @ 跳过 = 零发送，不主动清圈红圈会滞留→退避循环；统一走
+                # _clear_unread（后台点最新消息头像下方 / 旧方案置前点输入框）
+                self._clear_unread(win=win)
                 return False
         sender = window_msgs[-1].sender if window_msgs else chat_name
         # 文件识别：视觉层判定的文件卡片（type=FILE）唯一判据——归属/类型
@@ -2681,8 +2720,9 @@ class AgentBot(WeChatBot):
         self._group_seen.pop(chat_name, None)
 
     def _mark_session_read(self):
-        """点输入框清红圈（静默/处理完都调一次；失败只记日志）。"""
-        mark_read = getattr(self.wx, "mark_session_read", None)
+        """点输入框清红圈（保底回退：后台清圈主路径已改为头像下方点击；失败只记日志）。"""
+        wx = getattr(self, "wx", None)
+        mark_read = getattr(wx, "mark_session_read", None) if wx is not None else None
         if mark_read is None:
             return
         try:
@@ -2690,31 +2730,194 @@ class AgentBot(WeChatBot):
         except Exception as e:
             logger.warning(f"[已读] 标记已读失败: {e}")
 
-    def _clear_stale_unread(self, entry=None):
-        """红圈还在但窗口空（bot 已回复或无对方消息）：清圈防滞留循环。
+    def _clear_unread(self, win=None):
+        """零发送路径清红圈（no_reply / 群聊未 @ / 预算耗尽 / 全接收收尾 / 窗口空）。
 
-        典型场景：后台发送回复未触发微信「已读」交互，手机端未读同步回来
-        （或用户手动标未读后已回复），切缩放/重排后红圈重现——窗口里没有
-        新的对方消息可回，红圈每轮被迭代到、每 0.5s 打一条 [未读] 日志并
-        无限退避重试。优先用后端的 clear_stale_unread(bcx, bcy)（后台点会话
-        行两次：取消→重新选中，清掉粘滞未读）；没有位置条目或不支持时回退
-        点一次输入框标记已读。"""
-        toggle = getattr(self.wx, "clear_stale_unread", None)
-        if toggle is not None and isinstance(entry, tuple) and len(entry) == 2:
+        后台发送（默认）：点「最新一条对方消息头像下方」——纯 PostMessage，
+        不置前、不切选中、不截帧复检（清没清由下一轮红圈扫描观察；滞留也
+        不循环——游标剥空直接跳过）。拿不到头像块（窗口空 / 降级后端）→
+        回退 mark_session_read() 后台点输入框保底。
+        剪贴板粘贴（旧方案）：置前微信 + 真实点击输入框（旧版行为）。
+        标为未读粘滞圈不考虑（清不掉也不循环）。
+        """
+        wx = getattr(self, "wx", None)
+        mode = str(getattr(self, "send_mode", "background")
+                   or "background").strip().lower()
+        if mode == "clipboard":
+            fg_read = getattr(wx, "mark_session_read_foreground", None)
+            if callable(fg_read):
+                try:
+                    if fg_read():
+                        return
+                except Exception as e:
+                    logger.warning(f"[已读] 置前点击输入框失败: {e}")
+            self._mark_session_read()
+            return
+        click_fn = getattr(wx, "clear_unread_by_avatar_click", None)
+        if callable(click_fn):
             try:
-                if toggle(int(entry[0]), int(entry[1])):
-                    logger.info("[已读] 窗口空但红圈滞留——已重新选中会话标记已读")
+                try:
+                    ok = click_fn(win=win)
+                except TypeError:
+                    ok = click_fn()
+                if ok:
+                    logger.info("[已读] 已点击最新消息头像下方标记当前会话已读")
                     return
             except Exception as e:
-                logger.warning(f"[已读] 清除滞留红圈失败: {e}")
-        mark_read = getattr(self.wx, "mark_session_read", None)
-        if mark_read is None:
+                logger.warning(f"[已读] 头像下方清圈失败: {e}")
+        self._mark_session_read()
+
+    # ---------- 已读不再读游标（私聊 / 群聊仅 @） ----------
+
+    def _cursor_items(self, chat_name, window_msgs, win):
+        """把本轮可见消息装配成有序条目（游标最小单位）；块不可用返回 None。
+
+        与群聊全接收的 _group_items 同构：一条 = 一个消息块（analyze_window
+        的 other_blocks = 对方在 bot 最后一条消息之后的全部可见消息；媒体块
+        （图片/小表情）也在内，没有 OCR 文本也按块指纹签名）。window_msgs 是
+        get_messages 产出的文字/文件消息（y = 块 top）——块与消息按 top 合并。
+        blocks 缺失（测试桩/降级后端）返回 None → 不启用游标（保持旧行为）。
+        """
+        blocks = [b for b in (win.get("other_blocks") or [])
+                  if isinstance(b, dict)]
+        if not blocks:
+            return None
+        by_top_blk = {}
+        for b in blocks:
+            t = b.get("top")
+            if isinstance(t, int):
+                by_top_blk[t] = b
+        by_top_msg = {}
+        for m in (window_msgs or []):
+            y = getattr(m, "y", None)
+            if isinstance(y, int):
+                by_top_msg.setdefault(y, []).append(m)
+        tops = sorted(set(by_top_blk) | set(by_top_msg))
+        if not tops:
+            return None
+        items = []
+        for top in tops:
+            blk = by_top_blk.get(top) or {}
+            matched = by_top_msg.get(top) or []
+            msg = matched[0] if matched else None
+            bkind = str(blk.get("kind") or "").lower()
+            sender = chat_name or ""
+            content = ""
+            if msg is not None:
+                sender = (getattr(msg, "sender", None)
+                          or chat_name or "").strip()
+                mtype = getattr(msg, "type", None)
+                if mtype == MessageType.IMAGE:
+                    kind, content = "image", "[图片]"
+                elif mtype == MessageType.EMOJI:
+                    kind, content = "emoji", "[表情]"
+                elif mtype == MessageType.FILE:
+                    kind = "file"
+                    content = f"[文件: {str(msg.content).strip()}]"
+                else:
+                    raw = str(getattr(msg, "content", "") or "").strip()
+                    kind = "quote" if (bkind == "quote" or
+                                       raw.startswith("[引用 ")) else "text"
+                    content = raw
+            elif bkind == "image":
+                kind, content = "image", "[图片]"
+            elif bkind == "text" and blk.get("panel") is None \
+                    and not blk.get("media"):
+                kind, content = "emoji", "[表情]"
+            else:
+                kind = "other"
+            if kind in ("image", "emoji"):
+                sig = ("m", self._norm_group_text(sender),
+                       blk.get("fingerprint"))
+            elif kind == "other" and not content:
+                fp = blk.get("fingerprint")
+                if fp is not None:
+                    sig = ("m", self._norm_group_text(sender), fp)
+                else:
+                    # 没内容也没指纹：不可判重（唯一签名，永不剥离 → 宁重不丢）
+                    sig = ("u", top, len(items))
+            else:
+                sig = ("t", self._norm_group_text(sender),
+                       self._norm_group_text(content))
+            items.append({"kind": kind, "sender": sender, "content": content,
+                          "sig": sig, "msg": msg, "block": blk or None,
+                          "top": top})
+        return items
+
+    def _cursor_peek_new(self, chat_name, items):
+        """游标判重（只计算不写状态）：返回上次已处理前缀之后的新增段。
+
+        规则与 _group_peek_new 相同（最长后缀-前缀匹配剥掉已处理段；匹配段
+        里有指纹缺失的媒体就不剥）。私聊不做历史种子；「同文刷屏超过一屏
+        可见容量」与「重启种子」两类极端边界与群聊全接收同边界，不做兜底。
+        """
+        seen = list((getattr(self, "_seen_cursor", None) or {})
+                    .get(chat_name) or [])
+        sigs = [it["sig"] for it in items]
+        best = 0
+        for k in range(min(len(seen), len(sigs)), 0, -1):
+            if seen[-k:] == sigs[:k]:
+                best = k
+                break
+        if best and any(
+                it["kind"] in ("image", "emoji") and len(it["sig"]) >= 3
+                and it["sig"][2] is None
+                for it in items[:best]):
+            best = 0
+        return items[best:]
+
+    def _cursor_commit(self, chat_name, new_items):
+        """处理成功 → 把新增段推进游标（与群聊 _group_commit 同规则）。"""
+        if not new_items:
             return
-        try:
-            mark_read()
-            logger.info("[已读] 窗口空但红圈滞留——已点击输入框标记已读")
-        except Exception as e:
-            logger.warning(f"[已读] 清理滞留红圈失败: {e}")
+        cur = getattr(self, "_seen_cursor", None)
+        if not isinstance(cur, dict):
+            cur = self._seen_cursor = {}
+        seen = list(cur.get(chat_name) or [])
+        seen.extend(it["sig"] for it in new_items)
+        if len(seen) > 200:
+            seen = seen[-200:]
+        cur[chat_name] = seen
+
+    def _cursor_clear(self, chat_name):
+        """bot 真发出气泡后清空该会话游标（bot_bottom 将前移，防同文误判）。"""
+        cur = getattr(self, "_seen_cursor", None)
+        if isinstance(cur, dict):
+            cur.pop(chat_name, None)
+
+    def _cursor_filter_win(self, win, new_items):
+        """把 analyze_window 的窗口视图收窄到新增段（游标剥掉已处理前缀）。
+
+        只保留新增条目的块；bot_bottom 推进到新增段第一条的 top——下游
+        _window_msgs 的 y >= bot_bottom 过滤与媒体捕获的 min_top 随之只看
+        新增段（已处理旧图/旧文不会再被捕获或重读）。
+        """
+        if not isinstance(win, dict):
+            return win
+        out = dict(win)
+        blocks = [it["block"] for it in new_items if it.get("block")]
+        out["other_blocks"] = blocks
+        out["has_other"] = bool(new_items)
+        out["has_text"] = (
+            any(b.get("kind") in ("text", "quote") for b in blocks)
+            or any(it.get("kind") in ("text", "quote") and not it.get("block")
+                   for it in new_items))
+        out["has_media"] = (
+            any(b.get("kind") in ("image", "file") for b in blocks)
+            or any(it.get("kind") in ("image", "file") and not it.get("block")
+                   for it in new_items))
+        tops = [it["top"] for it in new_items if isinstance(it.get("top"), int)]
+        if tops:
+            out["bot_bottom"] = min(tops)
+            out["other_first_top"] = min(tops)
+        out["other_text"] = [b["panel"] for b in blocks
+                             if b.get("kind") in ("text", "quote")
+                             and b.get("panel")]
+        out["other_media"] = [b["media"] for b in blocks
+                              if b.get("kind") == "image" and b.get("media")]
+        out["other_files"] = [b["panel"] for b in blocks
+                              if b.get("kind") == "file" and b.get("panel")]
+        return out
 
     def _tool_reply_strict(self):
         """是否严格工具化回复（默认严格；未初始化的测试桩按旧行为）。"""
@@ -2755,6 +2958,7 @@ class AgentBot(WeChatBot):
         summary = (last_text or " ".join(marks) or "已通过工具发送")[:80]
         self._activity("ok", "已回复", chat=chat, summary=summary,
                        reason="tool_reply")
+        self._cursor_clear(chat)
         return True
 
     @staticmethod
@@ -2790,7 +2994,7 @@ class AgentBot(WeChatBot):
         if not new_items:
             # 屏幕上只有已处理过的消息（红圈滞留/重复扫描）：清圈回监听。
             # 返回 True = 本轮已处理（无新内容），不要落进失败退避分支。
-            self._mark_session_read()
+            self._clear_unread(win=win)
             return True
         batch_has_at = any(
             at_tag in (it["msg"].content or "")
@@ -2927,8 +3131,8 @@ class AgentBot(WeChatBot):
         self._group_commit(chat_name, new_items)
         self._apply_group_result(chat_name, resp, force_text_send,
                                  attachments=file_paths)
-        # 处理完（发没发都）点一次输入框清红圈，防滞留循环
-        self._mark_session_read()
+        # 处理完（发没发都）清红圈，防滞留循环
+        self._clear_unread(win=win)
         return True
 
     def _apply_group_result(self, chat_name, resp, force_text_send,

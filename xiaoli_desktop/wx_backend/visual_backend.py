@@ -1874,33 +1874,89 @@ class VisualBackend:
         finally:
             ch.restore_default_capture(orig)
 
-    def clear_stale_unread(self, bcx: int, bcy: int) -> bool:
-        """清除当前已选中会话的粘滞未读红圈（后台点行两次：取消→重新选中）。
+    def clear_unread_by_avatar_click(self, win: dict | None = None) -> bool:
+        """后台点「最新一条对方消息头像下方」清未读红圈（真人消息未读）。
 
-        场景：红圈还在但窗口空（bot 已回复；常见于后台回复未触发微信已读
-        交互、手机端未读同步回来，或切换缩放/重排后红圈重现）。此时会话
-        行本就处于选中态，后台 PostMessage 点输入框清不掉这种粘滞未读
-        （真机验证）；点该行两次（微信列表 toggle：取消选中→重新选中）后
-        未读角标消失且会话保持选中。若当前并未选中（采样色缺失/异常）则
-        只走一次 _click_badge_row（选中即清），避免把选中又切掉。
-        返回是否执行了清理动作（不代表角标一定已清，调用方以实际检测为准）。"""
+        点位全部按档位 ×k 换算（跨分辨率/缩放同构）：
+          x = 消息区左缘 + 60×k（头像窄带 15~105 的中点）
+          y = 消息区上缘 + avatar_top + 63×k（头像高）+ 16×k（头像下方留白）
+        avatar_top 优先取本轮 analyze_window 的 other_blocks 最新块（多数
+        路径已有，不再截帧）；没有（预算耗尽等未走分析的路径）才后台现截
+        一帧、用左侧头像检测取最下方头像。投递走 win_input.post_click（纯
+        PostMessage，不走系统点击兜底）——不置前、不切选中、不碰剪贴板。
+        不截帧复检：清没清由下一轮红圈扫描观察（上层游标保证滞留也不循环）。
+        真机验证（2560×1600@175%）：已选中会话行上的真人消息红圈一次清掉，
+        前台不变、选中态不变、不弹窗；头像正下方 16×k 处为纯背景（头像底边
+        由 63×k 头像高 + 留白覆盖）。
+        """
         if self._hwnd is None:
             return False
+        avatar_top = None
+        if isinstance(win, dict):
+            tops = []
+            for b in (win.get("other_blocks") or []):
+                try:
+                    tops.append(int(b.get("avatar_top")))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+            if tops:
+                avatar_top = max(tops)
+        if avatar_top is None:
+            shot = self._refresh(force=True, foreground=False)
+            if shot is None:
+                return False
+            w, h = shot.size
+            region = shot.crop((
+                int(w * self._message_region[0]), int(h * self._message_region[1]),
+                int(w * self._message_region[2]), int(h * self._message_region[3]),
+            ))
+            colors = detect_bubble_colors(region)
+            tops = detect_avatar_tops(region, colors.get("bg"), "left")
+            if not tops:
+                return False
+            avatar_top = max(tops)
+        rect = window_rect(self._hwnd)
+        if not rect:
+            return False
+        win_l, win_t, w, h = rect
+        ml = int(w * self._message_region[0])
+        mt = int(h * self._message_region[1])
+        mb = int(h * self._message_region[3])
+        x_px = ml + _pxr(60)
+        y_px = mt + int(avatar_top) + _pxr(63) + _pxr(16)
+        if not (mt <= y_px < mb):
+            # 落点不在消息区内（消息被滚动/窗口异常）→ 不冒险点，交调用方回退
+            return False
+        pt = win_input.client_point(self._hwnd, win_l + x_px, win_t + y_px)
+        if pt is None:
+            return False
+        return bool(win_input.post_click(self._hwnd, pt[0], pt[1]))
+
+    def mark_session_read_foreground(self) -> bool:
+        """旧方案（剪贴板发送模式）：置前微信 + 真实点击输入框清红圈。
+
+        后台 PostMessage 点输入框不被微信认作真实交互——已选中会话行上的
+        真人消息红圈清不掉（真机与日志循环复现）；旧版剪贴板方案「强制前置
+        后点击聊天框」可清。保留给 send_mode=clipboard 的零发送收尾
+        （no_reply 等）使用；后台模式改走 clear_unread_by_avatar_click。
+        """
         try:
-            selected = (self._selected_row_color is not None
-                        and self._is_row_selected(bcy))
-        except Exception:
-            selected = False
-        if not selected:
-            return bool(self._click_badge_row(bcx, bcy))
-        try:
-            self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
-            time.sleep(0.6)
-            self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
-            time.sleep(0.6)
+            rect = self._input_box_rect()
+            if rect is None:
+                logger.warning("[已读] 无法定位输入框，红圈可能滞留")
+                return False
+            cx = rect[0] + rect[2] // 2
+            cy = rect[1] + rect[3] // 2
+            self._foreground()
+            from .visual_win32 import per_monitor_dpi_context
+            import pyautogui
+            with per_monitor_dpi_context():
+                pyautogui.click(cx, cy)
+            time.sleep(0.3)
+            logger.info("[已读] 已置前并点击输入框标记当前会话已读")
             return True
         except Exception as e:
-            logger.warning(f"[已读] 清理滞留红圈点击失败: {e}")
+            logger.warning(f"[已读] 置前点击输入框失败: {e}")
             return False
 
     def mark_session_read(self) -> bool:

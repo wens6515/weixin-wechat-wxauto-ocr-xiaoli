@@ -1923,8 +1923,8 @@ class TestChatCardOverrides(unittest.TestCase):
             self.assertEqual(captured["system"], "GLOBAL")
 
 
-class TestStaleUnreadCleanup(unittest.TestCase):
-    """窗口空但红圈滞留（后台回复未同步已读/切缩放后红圈重现）：清圈防死循环。"""
+class TestUnreadClearing(unittest.TestCase):
+    """零发送清红圈：后台模式点头像下方 / 剪贴板旧方案置前点输入框 / 回退。"""
 
     def test_empty_window_unread_is_cleared(self):
         from xiaoli_bot import AgentBot
@@ -1944,43 +1944,100 @@ class TestStaleUnreadCleanup(unittest.TestCase):
         bot.wx = _Wx()
         self.assertFalse(bot._handle_unread_session((100, 200), switched=True))
         self.assertEqual(calls, [1],
-                         "红圈还在但窗口空 → 点输入框标记已读，防滞留循环")
+                         "红圈还在但窗口空 → 回退点输入框标记已读，防滞留循环")
 
-    def test_clear_stale_unread_tolerates_missing_backend(self):
+    def test_clear_unread_tolerates_missing_backend(self):
         from xiaoli_bot import AgentBot
 
         bot = AgentBot.__new__(AgentBot)
         bot.wx = object()
-        bot._clear_stale_unread()  # 无 mark_session_read：静默跳过，不抛异常
+        bot._clear_unread()  # 无任何后端清圈方法：静默跳过，不抛异常
 
-    def test_empty_window_prefers_row_toggle(self):
-        """有位置条目且后端支持 clear_stale_unread → 用点行两次清粘滞红圈。"""
+    def test_background_prefers_avatar_click_with_win(self):
+        from xiaoli_bot import AgentBot
+
+        calls = []
+        win = {"has_other": True, "other_blocks": [{"avatar_top": 100}]}
+
+        class _Wx:
+            def clear_unread_by_avatar_click(self, win=None):
+                calls.append(("avatar", win))
+                return True
+
+            def mark_session_read(self):
+                calls.append(("mark", None))
+
+        bot = AgentBot.__new__(AgentBot)
+        bot.wx = _Wx()
+        bot._clear_unread(win=win)
+        self.assertEqual(calls, [("avatar", win)],
+                         "后台模式优先点头像下方，不走点输入框")
+
+    def test_background_falls_back_to_input_click_when_no_avatar_method(self):
         from xiaoli_bot import AgentBot
 
         calls = []
 
         class _Wx:
-            def analyze_window(self, chat, skip_bot=0, assume_switched=False):
-                return {"has_other": False, "has_text": False, "has_media": False}
+            def mark_session_read(self):
+                calls.append("mark")
 
-            def clear_stale_unread(self, bcx, bcy):
-                calls.append((bcx, bcy))
+        bot = AgentBot.__new__(AgentBot)
+        bot.wx = _Wx()
+        bot._clear_unread(win=None)
+        self.assertEqual(calls, ["mark"])
+
+    def test_clipboard_mode_uses_foreground_click(self):
+        from xiaoli_bot import AgentBot
+
+        calls = []
+
+        class _Wx:
+            def mark_session_read_foreground(self):
+                calls.append("fg")
+                return True
+
+            def mark_session_read(self):
+                calls.append("mark")
+
+            def clear_unread_by_avatar_click(self, win=None):
+                calls.append("avatar")
+                return True
+
+        bot = AgentBot.__new__(AgentBot)
+        bot.wx = _Wx()
+        bot.send_mode = "clipboard"
+        bot._clear_unread(win=None)
+        self.assertEqual(calls, ["fg"],
+                         "剪贴板旧方案走置前+真实点击输入框")
+
+    def test_no_reply_clears_unread_with_turn_win(self):
+        """no_reply：写记忆 + 头像下方清圈（用本轮 analyze_window 的 win）。"""
+        from xiaoli_bot import AgentBot
+
+        calls = []
+        win = {"has_other": True, "other_blocks": [{"avatar_top": 100}]}
+
+        class _Wx:
+            def clear_unread_by_avatar_click(self, win=None):
+                calls.append(win)
                 return True
 
             def mark_session_read(self):
                 calls.append("mark")
 
         bot = AgentBot.__new__(AgentBot)
-        bot.nickname = "小漓"
-        bot._pending_placeholders = {}
         bot.wx = _Wx()
-        self.assertFalse(bot._handle_unread_session((1125, 162), switched=True))
-        self.assertEqual(calls, [(1125, 162)],
-                         "不应回退点输入框（清不掉粘滞未读）")
-        # 非位置条目（无坐标）→ 回退 mark_session_read
-        calls.clear()
-        bot._clear_stale_unread("王文生")
-        self.assertEqual(calls, ["mark"])
+        bot._pending_placeholders = {"王文生": 1}
+        bot._turn_win = win
+        hist = []
+        bot._add_history = lambda chat, role, content: hist.append((chat, role, content))
+        bot._activity = lambda *a, **k: None
+        self.assertTrue(bot._handle_no_reply("王文生", {}, "私聊 - 王文生：A"))
+        self.assertEqual(calls, [win])
+        self.assertEqual(hist, [("王文生", "user", "私聊 - 王文生：A"),
+                                ("王文生", "assistant", "[已读未回复]")])
+        self.assertEqual(bot._pending_placeholders, {})
 
 
 if __name__ == "__main__":

@@ -2206,31 +2206,74 @@ class TestBackgroundSendMode(unittest.TestCase):
             _fg.assert_called_once()
 
 
-class TestClearStaleUnread(unittest.TestCase):
-    """滞留红圈清理：已选中会话行时后台点行两次（取消→重新选中）清粘滞未读。"""
+class TestClearUnreadByAvatarClick(unittest.TestCase):
+    """后台清圈：点「最新一条对方消息头像下方」（纯 PostMessage，不截帧复检）。"""
 
-    def test_selected_row_clicked_twice(self):
+    def _backend(self):
         b = VisualBackend()
         b._hwnd = 0x1234
-        with mock.patch.object(b, "_is_row_selected", return_value=True), \
-             mock.patch.object(b, "_click") as click, \
-             mock.patch("wx_backend.visual_backend.time.sleep"):
-            self.assertTrue(b.clear_stale_unread(100, 200))
-        self.assertEqual(click.call_count, 2)
-        self.assertEqual(click.call_args_list[0][0][0],
-                         click.call_args_list[1][0][0])
+        b._message_region = (0.423, 0.1296, 0.9912, 0.8327)
+        return b
 
-    def test_unselected_row_uses_single_click_badge_row(self):
-        b = VisualBackend()
-        b._hwnd = 0x1234
-        with mock.patch.object(b, "_is_row_selected", return_value=False), \
-             mock.patch.object(b, "_click_badge_row", return_value=True) as cbr:
-            self.assertTrue(b.clear_stale_unread(100, 200))
-        cbr.assert_called_once_with(100, 200)
+    def test_clicks_below_newest_other_avatar_with_post_click(self):
+        b = self._backend()
+        win = {"other_blocks": [
+            {"avatar_top": 300, "top": 300, "kind": "text"},
+            {"avatar_top": 100, "top": 100, "kind": "text"}]}
+        with mock.patch("wx_backend.visual_backend.window_rect",
+                        return_value=(1000, 100, 1280, 1600)), \
+             mock.patch("wx_backend.visual_backend.win_input.client_point",
+                        return_value=(601, 386)) as cp, \
+             mock.patch("wx_backend.visual_backend.win_input.post_click",
+                        return_value=True) as pc:
+            self.assertTrue(b.clear_unread_by_avatar_click(win=win))
+        # 175% 档：x = 541 + 60 = 601；y = 207 + 300 + 63 + 16 = 586
+        cp.assert_called_once_with(0x1234, 1000 + 601, 100 + 586)
+        pc.assert_called_once_with(0x1234, 601, 386)
+
+    def test_falls_back_to_fresh_capture_when_no_win(self):
+        b = self._backend()
+        with mock.patch.object(b, "_refresh",
+                               return_value=_solid((1280, 1600), (30, 30, 30))), \
+             mock.patch("wx_backend.visual_backend.detect_bubble_colors",
+                        return_value={"bg": (30, 30, 30)}), \
+             mock.patch("wx_backend.visual_backend.detect_avatar_tops",
+                        return_value=[120]), \
+             mock.patch("wx_backend.visual_backend.window_rect",
+                        return_value=(0, 0, 1280, 1600)), \
+             mock.patch("wx_backend.visual_backend.win_input.client_point",
+                        return_value=(601, 386)) as cp, \
+             mock.patch("wx_backend.visual_backend.win_input.post_click",
+                        return_value=True) as pc:
+            self.assertTrue(b.clear_unread_by_avatar_click(win=None))
+        cp.assert_called_once_with(
+            0x1234, 541 + 60, 207 + 120 + 63 + 16)
+        pc.assert_called_once_with(0x1234, 601, 386)
+
+    def test_out_of_region_point_returns_false_without_click(self):
+        b = self._backend()
+        win = {"other_blocks": [
+            {"avatar_top": 1500, "top": 1500, "kind": "text"}]}
+        with mock.patch("wx_backend.visual_backend.window_rect",
+                        return_value=(0, 0, 1280, 1600)), \
+             mock.patch("wx_backend.visual_backend.win_input.post_click") as pc:
+            self.assertFalse(b.clear_unread_by_avatar_click(win=win))
+        pc.assert_not_called()
 
     def test_no_window_returns_false(self):
         b = VisualBackend()
-        self.assertFalse(b.clear_stale_unread(1, 2))
+        self.assertFalse(b.clear_unread_by_avatar_click(win=None))
+        self.assertFalse(b.mark_session_read_foreground())
+
+    def test_mark_session_read_foreground_foregrounds_and_clicks(self):
+        b = self._backend()
+        b._input_box_rect = lambda: (100, 200, 100, 40)
+        with mock.patch.object(b, "_foreground", return_value=True) as fg, \
+             mock.patch("pyautogui.click") as click, \
+             mock.patch("wx_backend.visual_backend.time.sleep"):
+            self.assertTrue(b.mark_session_read_foreground())
+        fg.assert_called_once()
+        click.assert_called_once_with(150, 220)
 
 
 if __name__ == "__main__":
