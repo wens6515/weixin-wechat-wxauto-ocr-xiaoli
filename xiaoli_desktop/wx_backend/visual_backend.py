@@ -80,6 +80,17 @@ _THEME_LABELS = {"light": "浅色", "dark": "深色"}
 # 浅色 (21,172,112)（后者与深色默认值各通道差 ≤8，容差 12 内本就判得中，
 # 这里按主题给初值是为了首帧就准，不依赖容差兜）。
 _SELECTED_ROW_COLOR = {"dark": (13, 168, 105), "light": (21, 172, 112)}
+# 选中行高亮「学习采样点」相对量（175% 标定物理值，运行时 ×k）：
+# 采样点落在点击行**头像正下方**的行内空白带（高亮纯色区）中线——
+#   横向 = 会话区左沿 + 52px（头像左缘 21 + 头像宽 63 的一半，正对头像中线）
+#   纵向 = 名字块中心（点击坐标 y）+ 61px（行顶+40 → 头像底+88 → 行底+113）
+# 这块空白带没有名字/预览/时间文字，也没有头像、未读角标、免打扰图标，
+# 不会像贴会话区左沿的旧采样点那样被边缘抗锯齿或其他元素干扰。
+_AVATAR_BELOW_SAMPLE_DX = 52
+_AVATAR_BELOW_SAMPLE_DY = 61
+# 「两次一致才学」：两次采样间隔（秒）与一致性的每通道容差
+_LEARN_SAMPLE_GAP = 0.15
+_LEARN_SAMPLE_TOL = 2
 
 # 强制窗口几何（尺寸+位置）的三个闸（详见 VisualBackend.enforce_window_geometry）：
 # 容差管「多大偏移算不一致」，复查间隔管「多久查一次」，静置管「刚调完等多久
@@ -1361,16 +1372,33 @@ class VisualBackend:
             logger.warning(f"[切换] 点击会话失败: {e}")
             return False
 
+    def _accepted_selected_colors(self) -> list[tuple[int, int, int]]:
+        """选中判定可接受的高亮色：主题标定色（稳定基准，永不丢弃）+ 学习色。
+
+        标定色 = _SELECTED_ROW_COLOR 的主题真机实测常态色，是选中判定的保底
+        基准：学习采样万一采到瞬时/异常颜色，也只会让白名单多一种颜色，不会
+        让常态选中行被判成未选中（否则红圈点击复验失败、条目被丢弃）。学习色
+        与标定色完全相同则不再重复列。
+        """
+        base = _SELECTED_ROW_COLOR.get(getattr(self, "_theme", None) or "dark",
+                                       _SELECTED_ROW_COLOR["dark"])
+        out = [base]
+        learned = getattr(self, "_selected_row_color", None)
+        if learned is not None and not any(
+                _color_close(learned, c, tol=0) for c in out):
+            out.append(learned)
+        return out
+
     def _is_row_selected(self, red_badge_y_or_item_y: int) -> bool:
-        """判断条目行背景是否命中缓存选中高亮色（阈值容差）。
+        """判断条目行背景是否命中选中高亮色（主题标定色 ∪ 学习色，阈值容差）。
 
         输入为条目行 y（屏幕坐标，红圈 y 或 OCR 名中心 y 均可——两者都落在
         该条目行内）。命中 = 微信 UI 已选中该会话，调用方不点击避免 toggle
-        取消选中。缓存缺失（_selected_row_color None）→ False，回退旧判定。
+        取消选中。
         后台静默截图（不置前）；状态检测必须 force 截图——region_changed
         相对上一帧 diff 不能用于当前状态检测（红圈已存在时两帧相同会漏读）。
         """
-        if self._selected_row_color is None or self._hwnd is None:
+        if self._hwnd is None:
             return False
         shot = self._refresh(force=True, foreground=False)
         if shot is None:
@@ -1384,30 +1412,56 @@ class VisualBackend:
             rgb = shot.convert("RGB").getpixel((px, py))
         except Exception:
             return False
-        return _color_close(rgb, self._selected_row_color)
+        return any(_color_close(rgb, c)
+                   for c in self._accepted_selected_colors())
+
+    def _sample_selected_row_pixel(self, screen_y: int):
+        """按头像位置取一个选中行高亮采样点像素（失败返回 None）。
+
+        采样点 = 会话区左沿 + 头像中线（_AVATAR_BELOW_SAMPLE_DX），纵坐标 =
+        名字块中心 y + 头像下方空白带中线（_AVATAR_BELOW_SAMPLE_DY）；两者
+        都是 175% 标定值，经 _pxr 按显示缩放 ×k 换算，跨分辨率/缩放档位
+        与三区域锚点同一口径。
+        """
+        shot = self._refresh(force=True, foreground=False)
+        if shot is None:
+            return None
+        w, h = shot.size
+        py = (screen_y - window_origin(self._hwnd)[1]
+              + _pxr(_AVATAR_BELOW_SAMPLE_DY))
+        px = int(w * self._session_region[0]) + _pxr(_AVATAR_BELOW_SAMPLE_DX)
+        if not (0 <= py < h and 0 <= px < w):
+            return None
+        try:
+            return shot.convert("RGB").getpixel((px, py))
+        except Exception:
+            return None
 
     def _learn_selected_row_color(self, screen_y: int) -> None:
         """点击成功且标题非空后，采样该会话条目行背景色缓存为选中高亮色。
 
         进程内缓存即可（无需持久化）：微信主题变化后，下一次点击成功会
-        重新采样覆盖旧值。采样点取列表区左缘内侧空白带（避开头像/文字）。
+        重新采样覆盖旧值（主题标定色基准始终保留在 _accepted_selected_colors）。
+        采样点锚在**头像位置**（头像正下方的行内空白带中线，见
+        _sample_selected_row_pixel）——那块没有文字、头像、未读角标或免打扰
+        图标；采样两次（间隔 _LEARN_SAMPLE_GAP）结果一致才更新缓存，采到
+        过渡/重绘帧时两次颜色不同，跳过本次学习、保留原值。
         """
         if self._hwnd is None:
             return
-        shot = self._refresh(force=True, foreground=False)
-        if shot is None:
+        first = self._sample_selected_row_pixel(screen_y)
+        if first is None:
             return
-        w, h = shot.size
-        py = screen_y - window_origin(self._hwnd)[1]
-        px = int(w * self._session_region[0]) + _pxr(5)
-        if not (0 <= py < h and 0 <= px < w):
+        time.sleep(_LEARN_SAMPLE_GAP)
+        second = self._sample_selected_row_pixel(screen_y)
+        if second is None:
             return
-        try:
-            rgb = shot.convert("RGB").getpixel((px, py))
-        except Exception:
+        if not _color_close(first, second, tol=_LEARN_SAMPLE_TOL):
+            logger.debug(f"[高亮] 两次采样不一致 {first} vs {second}，"
+                         "跳过本次学习（保留原缓存）")
             return
-        self._selected_row_color = rgb
-        logger.info(f"[高亮] 采样选中行背景色 {rgb}（y={screen_y}）")
+        self._selected_row_color = first
+        logger.info(f"[高亮] 采样选中行背景色 {first}（y={screen_y}）")
 
     def get_messages(self, chat: str | None, limit: int | None = None,
                      assume_switched: bool = False,

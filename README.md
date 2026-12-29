@@ -4,7 +4,7 @@
   <p><b>微信 AI 机器人 · 视觉版</b></p>
   <p><sub>不碰 UIA / CDP / 本地数据库，靠截图 + OCR 走微信 PC 4.x</sub></p>
   <p>
-    <img src="https://img.shields.io/badge/version-3.5.11-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
+    <img src="https://img.shields.io/badge/version-3.5.12-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
     <img src="https://img.shields.io/badge/WeChat_PC-4.x-35C48D?style=flat-square&amp;labelColor=0B2540" alt="WeChat PC 4.x">
     <img src="https://img.shields.io/badge/Windows-10+-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=windows&amp;logoColor=white" alt="Windows 10+">
     <img src="https://img.shields.io/badge/Python-3.12-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=python&amp;logoColor=white" alt="Python 3.12">
@@ -19,7 +19,7 @@
 <!-- 跨缩放适配自 v3.4.0 起落地；本提示随版本维护 -->
 
 > [!WARNING]
-> **v3.5.11 是「重复消息不再漏读 · 读图剪贴板复原」修复版本**：修复回复发出后对方紧接着重发同一条消息（如「对啊」「嗯」）被残留游标当成已处理而漏读的问题——回复气泡出现后本轮待提交游标一并作废（私聊与群聊仅 @ 都生效；模型静默 `no_reply` 的零发送路径仍保留游标防重读）；修复读取图片消息时微信「图片和视频」查看器的 Ctrl+C 原图覆盖用户剪贴板、读完不会恢复的问题——读图前快照原剪贴板、读完（含异常）原样恢复，快照失败则跳过 Ctrl+C 改走窗口截图裁剪兜底（支持文本/HTML/RTF/文件列表/位图 DIB/PNG 等标准格式；Win+V 剪贴板历史里已记录的条目无法单独清除）。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.10。
+> **v3.5.12 是「选中高亮采样修复」版本**：修复会话明明已经切过去、却报「点击后选中未转移——放弃该条目」导致红圈消息不处理的问题——选中行高亮的学习采样点从会话区左沿贴边单点改为**头像正下方空白带中线**（没有文字/角标/免打扰图标干扰，按头像位置 ×k 换算适配各分辨率与缩放档位），**两次截图采样一致才更新**缓存（过渡/重绘帧直接跳过），选中判定改为**主题标定色 ∪ 学习色双色白名单**（标定色永不丢，学习色再异常也不会把常态选中行误判成未选中）。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.11。
 
 > [!WARNING]
 > **自 v3.4.0 起，小漓适配各种 DPI 与显示缩放**——不再要求固定的分辨率与缩放比例（此前版本要求 2560×1600 + 175%）。v3.5.8 修复了运行期切换分辨率/缩放与在非 100% 缩放下启动后的坐标虚拟化问题，切换后无需重启即可自动重新适配。
@@ -65,9 +65,9 @@
 
 ## 下载安装（桌面版）
 
-**v3.5.11 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
+**v3.5.12 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
 
-👉 [点击下载 `xiaoli-setup-v3.5.11.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.11/xiaoli-setup-v3.5.11.exe)
+👉 [点击下载 `xiaoli-setup-v3.5.12.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.12/xiaoli-setup-v3.5.12.exe)
 
 > 想下载旧版本？前往 [Releases 页面](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases) 查看 v2.1.0 / v2.0.0 / v1.x 等所有历史版本与更新记录。
 
@@ -305,7 +305,7 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 - **浅色 / 深色双主题**：像素判据按主题分两套——深色气泡比背景亮（背景 30 / 气泡 47）、浅色气泡比背景暗（背景 250 / 气泡 238），浅色下气泡与背景只差约 12 色阶、图片里的浅灰页底与气泡只差 4，因此浅色一侧用「比背景暗的近背景窄带 ∩ 形状闸 ∩ 实心度闸」把气泡、文件卡片与图片分开（深色一侧仍按气泡色 ± 容差）。程序启动自动识别主题（会话列表区 ∪ 消息区亮度）、运行中随帧跟随，微信里切主题无需重启；识别不出来时按深色判据工作。未读红圈（品牌红）与选中行高亮（深浅两套都是绿）与主题无关，两套外观下同一判据
 - **已读不再读游标**：私聊与群聊仅 @ 复用全接收的签名前缀剥离（文字/引用/文件按归一化发送者+正文、图片/表情按块指纹；无指纹媒体不剥 → 宁重不丢）；模型沉默时微信里没有 bot 气泡、bot_bottom 不前移，靠游标剥掉已处理旧消息，只处理新增段（剥完为空直接清圈跳过，不调模型不写历史）；处理成功才提交、失败不提交（下轮重试）、bot 真正发出气泡后清空；群聊仅 @ 的 @ 过滤在游标剥离之后生效。不做同文刷屏超一屏兜底、不做历史种子（与群聊全接收同边界）
 - **静默/零发送清圈**：`no_reply`、群聊未 @、每日预算耗尽、全接收收尾、窗口空滞留统一走后台点「最新一条对方消息头像下方」（x=消息区左缘+60×k、y=消息区上缘+头像顶+63×k+16×k，纯窗口消息，不置前、不切选中、不截帧复检；清没清由下一轮红圈扫描观察）；拿不到头像块回退点输入框；剪贴板粘贴旧方案保持置前微信 + 真实点击输入框；微信里手动「标为未读」的粘滞圈不自动清
-- **会话判定**：未读条目按红圈几何切换（点击该行 + 选中像素复验；已选中不点击——微信列表是 toggle，点已选中条目会取消选中）；会话身份与群聊判定统一取自读消息那次联合 OCR 的标题带，位置模式拿不到名字就放弃本轮（宁可漏一条，也不把别处的消息当目标处理）；触发式发送（定时提醒/状态监视）发送前先切会话 + 读标题复验，确认不了则一条都不发
+- **会话判定**：未读条目按红圈几何切换（点击该行 + 选中像素复验；已选中不点击——微信列表是 toggle，点已选中条目会取消选中；选中高亮的学习采样点在头像正下方空白带、两次采样一致才更新，判定接受主题标定色 ∪ 学习色——防单次采样异常把常态选中行误判成未选中）；会话身份与群聊判定统一取自读消息那次联合 OCR 的标题带，位置模式拿不到名字就放弃本轮（宁可漏一条，也不把别处的消息当目标处理）；触发式发送（定时提醒/状态监视）发送前先切会话 + 读标题复验，确认不了则一条都不发
 - **群聊全接收的记忆**：消息按头像锚定的块逐条入史（群聊行首带发送者名，@ 原样保留），媒体落 `[图片]`/`[表情]`/`[文件: 名字]` 占位；模型沉默时 bot_bottom 不前移，靠每会话内存游标（文字用归一化正文、媒体用块内容指纹）剥掉已入史前缀——读到的全部记录、不重复记录；滚动出视口的消息读不到（视觉通道固有限制）。每个可见新消息批次触发一次带历史的模型调用（不是每条消息一次），费用随群活跃度上升。沉默不写任何 assistant 标记
 - **主动发起**：调度线程只算时间、只投队列；判定调用与发送都在主循环（判定会执行发送类工具，daemon 线程绝不碰微信窗口）。末条「sys：距上次聊天 X」是本次调用专属的 user 文本、不写记忆（用 user 而不是末尾 system——thinking 模型会把末尾 system 当成续写 assistant，要求回传 reasoning_content 而报 400）；模型调 no_reply 时连历史都不写，发出后只写 assistant 条目。每次判定即使不发也消耗 token
 - **联网搜索**：`web_search_backend=local`（默认）走搜狗/必应/百度三源并发 + 按优先级合并去重 + 网页正文抓取，零配置零 key；`auto` 下仅当当前会话生效端点为官方 `api.deepseek.com` 且模型为 `deepseek-flash` 系时改为声明服务端工具 `deepseek_web_search`/`deepseek_read_url`（不再声明本地 `web_search`/`web_fetch`，避免模型直接抓猜测 URL 绕开服务端）；服务端模式下 `temperature`/`top_p` 等参数被忽略、搜索工具本身不计费而结果按 token 计费；声明服务端工具时接口要求每条 assistant 前有 user，本轮会跳过第一条 user 之前的 assistant 历史（主动发起留下的早安排在开头会触发 400，只影响本次请求不改存储）；服务端工具被 400 拒绝时回落本地三源重试一次。搜索引擎跳转链接自动跟随解析到真实目标页；抓取式搜索无 SLA（搜索引擎改版会失效，三源互为冗余 + 模型换措辞重搜兜底）；百度自动化访问高频会触发安全验证页（自动降级由其余源补位）；实时数据不在搜索摘要里，由 web_fetch 抓网页正文读取
@@ -316,6 +316,7 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 
 ## 更新记录
 
+- [v3.5.12 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.12.md)（选中高亮采样修复 / 切换复验不再误报未转移）
 - [v3.5.11 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.11.md)（重复消息不再漏读 / 读图剪贴板复原）
 - [v3.5.10 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.10.md)（任务桥无头执行 / 任务页模型配置与执行实况 / 运行时模型池与识图标注 / 假失败兜底）
 - [v3.5.9 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.9.md)（智能静默清红圈 / 头像下方后台清圈 / 私聊已读不再读游标）

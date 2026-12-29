@@ -1413,15 +1413,16 @@ def _solid_with_badge(size=(200, 200)):
     return img
 
 
-def _solid_with_highlight_rows(size=(200, 200)):
-    """白底图 + y∈[40,70] 一条浅灰选中高亮行（微信列表选中背景 ≈ #F0F0F0）。
+def _solid_with_highlight_rows(size=(200, 200), color=(240, 240, 240)):
+    """白底图 + y∈[40,130] 一条选中高亮带。
 
-    其余行保持纯白（未选中背景）——用于「高亮行 vs 非高亮行」两种背景断言。
+    名字块中心（点击坐标）y=50 与头像下方空白带采样点 y=50+61=111 都落在
+    带内；其余区域保持纯白（未选中背景）——用于「高亮行 vs 非高亮行」断言。
     """
     from PIL import ImageDraw
     img = _solid(size, (255, 255, 255))
     d = ImageDraw.Draw(img)
-    d.rectangle([0, 40, 200, 70], fill=(240, 240, 240))  # 选中高亮行
+    d.rectangle([0, 40, 200, 130], fill=color)  # 选中高亮行（含头像下方采样点）
     return img
 
 
@@ -1730,6 +1731,82 @@ class TestSelectedRowHighlight(unittest.TestCase):
         _iter.assert_not_called()
         _click.assert_called_once_with(30, 50)
         self.assertEqual(b._current_chat, "联系人戊")
+
+    def test_is_row_selected_keeps_calibrated_color_when_learned_poisoned(self):
+        """学习色被污染成异常色（真机 (44,166,106)）时，主题标定色仍判已选中。
+
+        回归：旧实现只拿 _selected_row_color 单色比对，学习色一旦采到过渡色
+        → 常态选中行 (13,168,105) 永远不命中 → 红圈每轮点击 + 复验失败、条目被丢弃。
+        """
+        b = self._backend()
+        b._selected_row_color = (44, 166, 106)  # 坏学习色
+        img = _solid_with_highlight_rows(color=(13, 168, 105))  # 深色标定常态色
+        with mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
+                        return_value=img):
+            self.assertTrue(b._is_row_selected(50), "标定色应仍在选中白名单内")
+            self.assertFalse(b._is_row_selected(150), "未选中行不得误判")
+        self.assertEqual(b._selected_row_color, (44, 166, 106),
+                         "学习色缓存不被改写")
+
+    def test_learn_samples_below_avatar_not_name_center(self):
+        """学习采样点 = 头像正下方空白带中线（名字中心 y+61），不是名字行本身。"""
+        from PIL import ImageDraw
+        from wx_backend.visual_backend import _AVATAR_BELOW_SAMPLE_DX
+        b = self._backend()
+        b._selected_row_color = (0, 0, 0)
+        img = _solid((200, 200), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 40, 200, 70], fill=(240, 240, 240))   # 名字行（旧采样点）
+        d.rectangle([0, 100, 200, 130], fill=(9, 88, 177))    # 头像下方空白带
+        px = int(200 * b._session_region[0]) + _AVATAR_BELOW_SAMPLE_DX  # k=1
+        self.assertEqual(img.getpixel((px, 111)), (9, 88, 177))
+        with mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
+                        return_value=img), mock.patch("time.sleep"):
+            b._learn_selected_row_color(50)
+        self.assertEqual(b._selected_row_color, (9, 88, 177),
+                         "应采到头像下方空白带的颜色（而不是名字行的旧采样色）")
+
+    def test_learn_requires_two_consistent_samples(self):
+        """两次采样不一致（过渡/重绘帧）→ 跳过学习、保留原缓存；一致才更新。"""
+        from PIL import ImageDraw
+        b = self._backend()
+        b._selected_row_color = (13, 168, 105)
+        img_a = _solid((200, 200), (255, 255, 255))
+        ImageDraw.Draw(img_a).rectangle([0, 100, 200, 130], fill=(77, 88, 99))
+        img_b = _solid((200, 200), (255, 255, 255))
+        ImageDraw.Draw(img_b).rectangle([0, 100, 200, 130], fill=(77, 88, 130))
+        with mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
+                        side_effect=[img_a, img_b]), mock.patch("time.sleep"):
+            b._learn_selected_row_color(50)
+        self.assertEqual(b._selected_row_color, (13, 168, 105), "不一致不得更新")
+        with mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
+                        side_effect=[img_a, img_a]), mock.patch("time.sleep"):
+            b._learn_selected_row_color(50)
+        self.assertEqual(b._selected_row_color, (77, 88, 99), "两次一致才更新")
+
+    def test_learn_sample_point_scales_with_display_scale(self):
+        """非 175% 档位：头像下方采样点按 ×k 换算（150% 档位落点正确）。"""
+        from PIL import ImageDraw
+        from wx_backend import visual_scale
+        from wx_backend.visual_backend import (_AVATAR_BELOW_SAMPLE_DX,
+                                              _AVATAR_BELOW_SAMPLE_DY)
+        old = visual_scale.active_scale()
+        try:
+            visual_scale.set_active_scale(150)
+            b = self._backend()
+            b._selected_row_color = (0, 0, 0)
+            l = int(200 * b._session_region[0])
+            px = l + visual_scale.pxr(_AVATAR_BELOW_SAMPLE_DX)
+            py = 50 + visual_scale.pxr(_AVATAR_BELOW_SAMPLE_DY)
+            img = _solid((200, 200), (255, 255, 255))
+            d = ImageDraw.Draw(img)
+            d.rectangle([px - 1, py - 1, px + 1, py + 1], fill=(66, 77, 88))
+            with mock.patch("wx_backend.visual_backend.VisualBackend._refresh",
+                            return_value=img), mock.patch("time.sleep"):
+                b._learn_selected_row_color(50)
+            self.assertEqual(b._selected_row_color, (66, 77, 88))
+        finally:
+            visual_scale.set_active_scale(old)
 
 
 # ---- 区域恒为内置常量（用户自定义标定已撤回） ----
