@@ -938,6 +938,81 @@ class TestImageCaptureBranches(unittest.TestCase):
         pg.screenshot.assert_called_once_with(region=(1000, 500, 800, 1000))
         shot.crop.assert_called_once_with((40, 60, 160, 180))
 
+    def test_copy_image_from_viewer_snapshots_and_restores_clipboard(self):
+        """读图 Ctrl+C 前快照剪贴板、读完恢复原内容（原样写回快照）。"""
+        from unittest import mock as _mock
+        bot = self._bot()
+        src = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+        src.write(b"img")
+        src.close()
+        events = []
+        snap = [(13, b"orig")]
+
+        def _snap():
+            events.append("snapshot")
+            return snap
+
+        def _grab():
+            events.append("grab")
+            return [src.name]
+
+        def _restore(s):
+            events.append(("restore", s))
+            return True
+
+        try:
+            with _mock.patch("xiaoli_app.media_capture.pyautogui") as pg, \
+                 _mock.patch("xiaoli_app.media_capture.snapshot_clipboard",
+                             side_effect=_snap), \
+                 _mock.patch("xiaoli_app.media_capture.restore_clipboard",
+                             side_effect=_restore), \
+                 _mock.patch("PIL.ImageGrab.grabclipboard", side_effect=_grab), \
+                 _mock.patch("time.sleep"):
+                pg.hotkey.side_effect = lambda *a, **k: events.append("hotkey")
+                out = bot._copy_image_from_viewer()
+            self.assertTrue(out and os.path.isfile(out))
+            self.assertEqual(events, ["snapshot", "hotkey", "grab",
+                                      ("restore", snap)])
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(src.name)
+            except OSError:
+                pass
+
+    def test_copy_image_restores_clipboard_on_exception(self):
+        from unittest import mock as _mock
+        bot = self._bot()
+        snap = [(13, b"orig")]
+        with _mock.patch("xiaoli_app.media_capture.pyautogui") as pg, \
+             _mock.patch("xiaoli_app.media_capture.snapshot_clipboard",
+                         return_value=snap), \
+             _mock.patch("xiaoli_app.media_capture.restore_clipboard",
+                         return_value=True) as _restore, \
+             _mock.patch("PIL.ImageGrab.grabclipboard",
+                         side_effect=RuntimeError("boom")), \
+             _mock.patch("time.sleep"):
+            out = bot._copy_image_from_viewer()
+        self.assertIsNone(out)
+        pg.hotkey.assert_called_once_with("ctrl", "c")
+        _restore.assert_called_once_with(snap)
+
+    def test_copy_image_snapshot_failure_skips_ctrl_c(self):
+        """快照失败时不碰剪贴板（不按 Ctrl+C），返回 None 走裁剪兜底。"""
+        from unittest import mock as _mock
+        bot = self._bot()
+        with _mock.patch("xiaoli_app.media_capture.pyautogui") as pg, \
+             _mock.patch("xiaoli_app.media_capture.snapshot_clipboard",
+                         return_value=None), \
+             _mock.patch("xiaoli_app.media_capture.restore_clipboard") as _restore:
+            out = bot._copy_image_from_viewer()
+        self.assertIsNone(out)
+        pg.hotkey.assert_not_called()
+        _restore.assert_not_called()
+
 
 # ---- 文件显示名提取 + 目录快照增量（微信保留源时间戳的应对） ----
 

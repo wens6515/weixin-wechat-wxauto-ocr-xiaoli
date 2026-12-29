@@ -23,6 +23,8 @@ from wx_backend.visual_backend import (
 )
 from wx_backend.visual_win32 import per_monitor_dpi_context
 
+from xiaoli_app.task_bridge import restore_clipboard, snapshot_clipboard
+
 logger = logging.getLogger("xiaoli")
 
 
@@ -107,7 +109,8 @@ class MediaCaptureMixin:
         路径列表（时间正序）。单张失败跳过，不拖垮整批。
 
         - 真图片：点击打开「图片和视频」查看器 → Ctrl+C 复制原图进剪贴板
-          （CF_HDROP 原始分辨率，替代旧预览窗截屏）→ ESC 关查看器。ESC 只
+          （CF_HDROP 原始分辨率，替代旧预览窗截屏）→ ESC 关查看器。Ctrl+C
+          前快照剪贴板、读完恢复原内容（不把用户剪贴板留在图片上）。ESC 只
           在确认查看器存在时才按（表情路径按 ESC 会关掉微信主窗口，真机
           事故）。剪贴板为空（复制失败）→ 落表情路线兜底（先关查看器）
         - 没开（表情包/引用缩略图）：全程不碰 ESC/Ctrl+C，截微信主窗口按
@@ -142,8 +145,16 @@ class MediaCaptureMixin:
         """查看器已打开时：Ctrl+C 复制原图 → 读剪贴板 → 返回临时文件路径。
 
         不负责开关查看器（调用方确认存在并统一 ESC 关闭）；返回 None =
-        复制失败，调用方落表情路线。"""
+        复制失败，调用方落表情路线。
+
+        Ctrl+C 会覆盖用户剪贴板：按之前先快照，读完在 finally 里原样恢复；
+        快照失败（被占用等）就不按 Ctrl+C、直接返回 None 走裁剪兜底——
+        避免把剪贴板改成恢复不了的内容。"""
         tmp_path = None
+        snapshot = snapshot_clipboard()
+        if snapshot is None:
+            logger.warning("[图片复制] 剪贴板快照失败（可能被占用），跳过 Ctrl+C 走裁剪兜底")
+            return None
         try:
             pyautogui.hotkey('ctrl', 'c')
             time.sleep(0.5)
@@ -176,6 +187,12 @@ class MediaCaptureMixin:
                 except Exception:
                     pass
             return None
+        finally:
+            try:
+                if not restore_clipboard(snapshot):
+                    logger.warning("[图片复制] 恢复原剪贴板失败")
+            except Exception as e:
+                logger.warning(f"[图片复制] 恢复原剪贴板异常: {e}")
 
     def _crop_media_region(self, ml, mt, mr, mb):
         """表情路线：截微信主窗口并按媒体矩形裁剪表情本体，返回临时文件路径。

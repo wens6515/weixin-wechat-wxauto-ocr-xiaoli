@@ -168,6 +168,63 @@ class TestPrivateReadCursor(unittest.TestCase):
         self.assertEqual(bot._send_parts("王文生", "hi"), 1)
         self.assertNotIn("王文生", bot._seen_cursor)
 
+    def test_cursor_clear_invalidates_same_chat_pending_only(self):
+        bot = _bot(_FakeWx())
+        items = [{"sig": ("t", "王文生", "A")}]
+        bot._cursor_pending = ("王文生", items)
+        bot._cursor_clear("别人")
+        self.assertEqual(bot._cursor_pending, ("王文生", items))
+        bot._cursor_clear("王文生")
+        self.assertIsNone(bot._cursor_pending)
+
+    def test_repeated_message_after_reply_is_processed(self):
+        """回复发出清空游标后，外层不得把本轮批次再提交回去——对方随后
+        重发同文（截图里的第二条「对啊」）必须当新消息处理，不能被剥空。"""
+        wx = _FakeWx()
+        bot = _bot(wx)
+
+        def handle(chat, sender, content, msg_id=None, multi_sender=False,
+                   img_paths=None):
+            bot._handle_text_calls.append(content)
+            bot._cursor_clear(chat)  # 模拟回复气泡发出（发送链路内部会调）
+            return True
+
+        bot._handle_text = handle
+        wx.set_round([_blk(100)], [_msg("王文生", "对啊", 100)])
+        self.assertTrue(bot._handle_unread_session((1489, 172), switched=True))
+        self.assertIsNone(bot._seen_cursor.get("王文生"))
+        # 下一轮：bot 已回复，旧「对啊」在 bot 气泡上方不在窗口里，
+        # 窗口只剩对方新发的一条同文消息
+        wx.set_round([_blk(320)], [_msg("王文生", "对啊", 320)])
+        self.assertTrue(bot._handle_unread_session((1489, 172), switched=True))
+        self.assertEqual(bot._handle_text_calls, ["对啊", "对啊"])
+
+    def test_mention_repeated_message_after_reply_is_processed(self):
+        """群聊仅 @ 同一游标：回复后群里重发同文 @ 消息也不能被剥掉。"""
+        wx = _FakeWx()
+        wx._current_title = "闲聊集团"
+        wx._current_is_group = True
+        bot = _bot(wx)
+        bot.group_reply_mode = "mention"
+        bot._chat_is_group = {}
+
+        def handle(chat, sender, content, msg_id=None, multi_sender=False,
+                   img_paths=None):
+            bot._handle_text_calls.append(content)
+            bot._cursor_clear(chat)
+            return True
+
+        bot._handle_text = handle
+        wx.set_round([_blk(100)],
+                     [_msg("群友乙", "@小漓 来不来", 100, chat="闲聊集团")])
+        self.assertTrue(bot._handle_unread_session((1489, 172), switched=True))
+        self.assertIsNone(bot._seen_cursor.get("闲聊集团"))
+        wx.set_round([_blk(320)],
+                     [_msg("群友乙", "@小漓 来不来", 320, chat="闲聊集团")])
+        self.assertTrue(bot._handle_unread_session((1489, 172), switched=True))
+        self.assertEqual(bot._handle_text_calls,
+                         ["@小漓 来不来", "@小漓 来不来"])
+
     def test_mention_mode_at_filter_works_with_cursor(self):
         wx = _FakeWx()
         wx._current_title = "闲聊集团"

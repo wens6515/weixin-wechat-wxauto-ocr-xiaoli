@@ -259,11 +259,12 @@ def snapshot_clipboard():
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     opened = False
     try:
-        for _ in range(5):
+        # 刚写完剪贴板的程序可能短暂占用，重试 8×30ms
+        for _ in range(8):
             if user32.OpenClipboard(None):
                 opened = True
                 break
-            time.sleep(0.02)
+            time.sleep(0.03)
         if not opened:
             return None
         snap = []
@@ -331,11 +332,12 @@ def restore_clipboard(snapshot):
     kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
     opened = False
     try:
-        for _ in range(5):
+        # 刚写完剪贴板的程序可能短暂占用，重试 8×30ms
+        for _ in range(8):
             if user32.OpenClipboard(None):
                 opened = True
                 break
-            time.sleep(0.02)
+            time.sleep(0.03)
         if not opened:
             return False
         user32.EmptyClipboard()

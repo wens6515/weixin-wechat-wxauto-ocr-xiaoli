@@ -2957,10 +2957,19 @@ class AgentBot(WeChatBot):
         cur[chat_name] = seen
 
     def _cursor_clear(self, chat_name):
-        """bot 真发出气泡后清空该会话游标（bot_bottom 将前移，防同文误判）。"""
+        """bot 真发出气泡后清空该会话游标（bot_bottom 将前移，防同文误判）。
+
+        同时作废本轮待提交的 _cursor_pending：外层 _handle_unread_session 在
+        处理成功后会把本轮批次提交回游标；若期间已发出气泡（本函数已把游标
+        清空），再提交回去就会残留刚处理过的尾部消息——对方随后重发同文时
+        会被前缀匹配剥成空、整条漏掉。
+        """
         cur = getattr(self, "_seen_cursor", None)
         if isinstance(cur, dict):
             cur.pop(chat_name, None)
+        pend = getattr(self, "_cursor_pending", None)
+        if pend and pend[0] == chat_name:
+            self._cursor_pending = None
 
     def _cursor_filter_win(self, win, new_items):
         """把 analyze_window 的窗口视图收窄到新增段（游标剥掉已处理前缀）。
