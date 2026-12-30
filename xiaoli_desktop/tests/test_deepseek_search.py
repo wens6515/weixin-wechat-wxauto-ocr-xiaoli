@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""DeepSeek 服务端联网（web_search_backend=auto）测试：默认 local、判定矩阵
-（官方端点 + deepseek-flash 系才启用）、按聊天绑定卡切换、payload 声明、
-server_tool_calls 回传保留、400 回落本地三源。不发真实网络请求。"""
+"""DeepSeek 搜索源（web_search_backend=auto）测试：默认 local、判定矩阵
+（官方端点 + deepseek-flash 系才启用）、按聊天绑定卡切换、请求 tools 仍只
+声明本地函数工具（不声明 deepseek_web_search / deepseek_read_url 服务端
+联网工具——实测声明它们会让跨轮前缀缓存失效）、工具执行端路由到 DeepSeek
+独立 Search / Fetch API（失败回落本地三源）。不发真实网络请求。"""
 import os
 import sys
 import tempfile
@@ -13,12 +15,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import wechat_bot
 from wechat_bot import REPLY_MAX_TOKENS, WeChatBot
-from xiaoli_app import config_store
-from xiaoli_app.llm_client import ApiCallError
+from xiaoli_app import config_store, web_search as ws
+from xiaoli_app.web_search import DeepSeekFetchError, DeepSeekSearchError
 
 OFFICIAL = "https://api.deepseek.com/v1/chat/completions"
 SILICON = "https://api.siliconflow.cn/v1/chat/completions"
-SRV = ("deepseek_web_search", "deepseek_read_url")
 
 
 def make_bot(**over):
@@ -87,20 +88,24 @@ class TestSearchBackendMatrix(unittest.TestCase):
         tools = bot._vision_tools(None)
         self.assertIn("web_search", fn_names(tools))
         self.assertIn("web_fetch", fn_names(tools))
-        self.assertNotIn("deepseek_web_search", types_of(tools))
+        self.assertFalse(bot._deepseek_server_search_active(None))
 
-    def test_auto_official_flash_uses_server_tools(self):
+    def test_auto_official_flash_keeps_local_function_tools(self):
+        """auto 命中 DeepSeek 条件时请求工具面也不变：仍只声明本地函数工具。"""
         bot = make_bot(web_search_backend="auto")
         tools = bot._vision_tools(None)
-        self.assertEqual(types_of(tools).count("deepseek_web_search"), 1)
-        self.assertEqual(types_of(tools).count("deepseek_read_url"), 1)
-        self.assertNotIn("web_search", fn_names(tools), "本地 web_search 不再声明")
-        self.assertNotIn("web_fetch", fn_names(tools),
-                         "auto 命中时本地 web_fetch 也不声明（防模型绕开服务端联网）")
+        self.assertIn("web_search", fn_names(tools))
+        self.assertIn("web_fetch", fn_names(tools))
+        self.assertNotIn("deepseek_web_search", types_of(tools),
+                         "不得在请求 tools 里声明服务端联网工具（会破坏前缀缓存）")
+        self.assertNotIn("deepseek_read_url", types_of(tools))
+        self.assertTrue(bot._deepseek_server_search_active(None))
 
     def test_search_source_note(self):
         bot = make_bot(web_search_backend="auto")
-        self.assertIn("auto→DeepSeek 服务端联网", bot._search_source_note(None))
+        note = bot._search_source_note(None)
+        self.assertIn("auto→DeepSeek 搜索 API", note)
+        self.assertIn("web_search/web_fetch", note)
         bot2 = make_bot(web_search_backend="local")
         self.assertIn("local 本地三源", bot2._search_source_note(None))
         bot3 = make_bot(web_search_backend="auto", vision_api_url=SILICON,
@@ -113,14 +118,12 @@ class TestSearchBackendMatrix(unittest.TestCase):
         for model in ("deepseek-v4-flash", "deepseek:deepseek-v4-flash",
                       "deepseek-v4-flash-vision-exp"):
             bot = make_bot(web_search_backend="auto", chat_model=model)
-            self.assertIn("deepseek_web_search", types_of(bot._vision_tools(None)), model)
+            self.assertTrue(bot._deepseek_server_search_active(None), model)
 
     def test_auto_pro_and_other_models_stay_local(self):
         for model in ("deepseek-v4-pro", "deepseek-chat", "glm-5.3"):
             bot = make_bot(web_search_backend="auto", chat_model=model)
-            tools = bot._vision_tools(None)
-            self.assertNotIn("deepseek_web_search", types_of(tools), model)
-            self.assertIn("web_search", fn_names(tools), model)
+            self.assertFalse(bot._deepseek_server_search_active(None), model)
 
     def test_auto_third_party_and_lookalike_host_stay_local(self):
         for url in (SILICON,
@@ -128,12 +131,11 @@ class TestSearchBackendMatrix(unittest.TestCase):
                     "https://relay.example.com/api.deepseek.com/chat/completions",
                     "not-a-url"):
             bot = make_bot(web_search_backend="auto", vision_api_url=url, api_url=url)
-            tools = bot._vision_tools(None)
-            self.assertNotIn("deepseek_web_search", types_of(tools), url)
-            self.assertIn("web_search", fn_names(tools), url)
+            self.assertFalse(bot._deepseek_server_search_active(None), url)
 
     def test_explicit_local_keeps_local_even_on_deepseek(self):
         bot = make_bot(web_search_backend="local")
+        self.assertFalse(bot._deepseek_server_search_active(None))
         self.assertIn("web_search", fn_names(bot._vision_tools(None)))
 
     def test_per_chat_card_override_switches_backend(self):
@@ -143,17 +145,13 @@ class TestSearchBackendMatrix(unittest.TestCase):
                        api_url=SILICON, chat_model="glm-5.3")
         bot.chat_card_params = params
         # 活跃卡（硅基流动）→ 本地
-        self.assertNotIn("deepseek_web_search", types_of(bot._vision_tools("小红")))
-        self.assertIn("web_search", fn_names(bot._vision_tools("小红")))
-        # 绑定卡（官方 deepseek-flash）→ 服务端
-        tools = bot._vision_tools("小明")
-        self.assertIn("deepseek_web_search", types_of(tools))
-        self.assertNotIn("web_search", fn_names(tools))
+        self.assertFalse(bot._deepseek_server_search_active("小红"))
+        # 绑定卡（官方 deepseek-flash）→ DeepSeek 搜索 API
+        self.assertTrue(bot._deepseek_server_search_active("小明"))
 
     def test_feature_off_declares_nothing(self):
         bot = make_bot(web_search_backend="auto", web_search_enabled=False)
         tools = bot._vision_tools(None)
-        self.assertNotIn("deepseek_web_search", types_of(tools))
         self.assertNotIn("web_search", fn_names(tools))
         self.assertNotIn("web_fetch", fn_names(tools))
 
@@ -161,7 +159,6 @@ class TestSearchBackendMatrix(unittest.TestCase):
         bot = make_bot(web_search_backend="auto")
         bot.chat_feature_overrides = {"小明": {"web_search": False}}
         tools = bot._vision_tools("小明")
-        self.assertNotIn("deepseek_web_search", types_of(tools))
         self.assertNotIn("web_search", fn_names(tools))
 
     def test_dirty_backend_value_normalized_in_load(self):
@@ -180,7 +177,141 @@ class TestSearchBackendMatrix(unittest.TestCase):
         self.assertEqual(cfg["web_search_backend"], "local")
 
 
-class TestServerToolPayload(unittest.TestCase):
+class TestSearchApiClient(unittest.TestCase):
+    """DeepSeek 独立 Search / Fetch API 封装（mock requests.post）。"""
+
+    def _resp(self, status=200, body=None):
+        r = mock.Mock()
+        r.status_code = status
+        r.text = "" if body is None else str(body)
+        r.json = mock.Mock(return_value=body)
+        return r
+
+    def test_deepseek_search_parses_results(self):
+        body = {"type": "text", "results": [
+            {"title": "标题甲", "url": "https://a.example/1",
+             "snippet": "短摘要", "summary": "长摘要" * 30, "rerank_score": 2.1},
+            {"title": "", "url": "", "snippet": "无链接跳过"},
+            {"title": "标题乙", "url": "https://b.example/2",
+             "snippet": "只有短摘要"},
+        ]}
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(200, body)) as post:
+            out = ws.deepseek_search("天气", "sk-test", count=5)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["title"], "标题甲")
+        self.assertEqual(out[0]["url"], "https://a.example/1")
+        self.assertEqual(out[0]["source"], "DeepSeek")
+        self.assertTrue(out[0]["snippet"].startswith("长摘要"),
+                        "优先用长摘要 summary")
+        self.assertLessEqual(len(out[0]["snippet"]), ws.DS_SNIPPET_MAX)
+        self.assertEqual(out[1]["snippet"], "只有短摘要")
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], ws.DEEPSEEK_API_BASE + "/v1/tools/search")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer sk-test")
+        self.assertEqual(kwargs["json"], {"query": "天气", "count": 5})
+
+    def test_deepseek_search_empty_and_errors(self):
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(200, {"type": "text", "results": []})):
+            self.assertEqual(ws.deepseek_search("q", "k"), [])
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(402, "insufficient balance")):
+            with self.assertRaises(DeepSeekSearchError):
+                ws.deepseek_search("q", "k")
+        with self.assertRaises(DeepSeekSearchError):
+            ws.deepseek_search("q", "")
+        with self.assertRaises(DeepSeekSearchError):
+            ws.deepseek_search("  ", "k")
+
+    def test_deepseek_fetch_returns_title_and_content(self):
+        body = {"title": "页面标题", "content": "# 正文\n内容"}
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(200, body)) as post:
+            out = ws.deepseek_fetch("https://a.example/page", "sk-test")
+        self.assertIn("页面标题", out)
+        self.assertIn("# 正文", out)
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], ws.DEEPSEEK_API_BASE + "/v1/tools/fetch")
+        self.assertEqual(kwargs["json"], {"url": "https://a.example/page"})
+        # 已经以标题开头的不重复加
+        body2 = {"title": "标题", "content": "标题\n正文内容"}
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(200, body2)):
+            out2 = ws.deepseek_fetch("https://a.example/page", "k")
+        self.assertEqual(out2.count("标题"), 1)
+
+    def test_deepseek_fetch_errors(self):
+        with self.assertRaises(DeepSeekFetchError):
+            ws.deepseek_fetch("ftp://x", "k")
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(200, {"title": "t", "content": ""})):
+            with self.assertRaises(DeepSeekFetchError):
+                ws.deepseek_fetch("https://a.example/x", "k")
+        with mock.patch("xiaoli_app.web_search.requests.post",
+                        return_value=self._resp(500, "oops")):
+            with self.assertRaises(DeepSeekFetchError):
+                ws.deepseek_fetch("https://a.example/x", "k")
+
+
+class TestSearchToolRouting(unittest.TestCase):
+    """工具执行端路由：auto 命中走 DeepSeek API（失败回落本地），否则本地。"""
+
+    def test_run_web_search_uses_deepseek_api_in_auto(self):
+        bot = make_bot(web_search_backend="auto")
+        fake = [{"title": "t", "url": "https://x", "snippet": "s",
+                 "source": "DeepSeek"}]
+        with mock.patch.object(wechat_bot, "deepseek_search",
+                               return_value=fake) as ds, \
+                mock.patch.object(wechat_bot, "web_search") as loc:
+            out = bot._run_web_search("天气", None)
+        self.assertEqual(out, fake)
+        ds.assert_called_once_with("天气", "k")
+        loc.assert_not_called()
+
+    def test_run_web_search_falls_back_to_local_on_api_error(self):
+        bot = make_bot(web_search_backend="auto")
+        local = [{"title": "本地", "url": "https://l", "snippet": "s",
+                  "source": "sogou"}]
+        with mock.patch.object(wechat_bot, "deepseek_search",
+                               side_effect=DeepSeekSearchError("boom")), \
+                mock.patch.object(wechat_bot, "web_search",
+                                  return_value=local) as loc:
+            out = bot._run_web_search("天气", None)
+        self.assertEqual(out, local)
+        loc.assert_called_once()
+
+    def test_run_web_search_uses_local_when_not_auto(self):
+        bot = make_bot(web_search_backend="local")
+        local = [{"title": "本地", "url": "https://l", "snippet": "s",
+                  "source": "sogou"}]
+        with mock.patch.object(wechat_bot, "deepseek_search") as ds, \
+                mock.patch.object(wechat_bot, "web_search",
+                                  return_value=local):
+            self.assertEqual(bot._run_web_search("天气", None), local)
+        ds.assert_not_called()
+
+    def test_run_web_fetch_routing_and_fallback(self):
+        bot = make_bot(web_search_backend="auto")
+        with mock.patch.object(wechat_bot, "deepseek_fetch",
+                               return_value="正文") as df:
+            self.assertEqual(bot._run_web_fetch("https://x", None), "正文")
+        df.assert_called_once_with("https://x", "k")
+        with mock.patch.object(wechat_bot, "deepseek_fetch",
+                               side_effect=DeepSeekFetchError("boom")), \
+                mock.patch.object(wechat_bot, "web_fetch",
+                                  return_value="本地正文") as wf:
+            self.assertEqual(bot._run_web_fetch("https://x", None), "本地正文")
+        wf.assert_called_once()
+        bot2 = make_bot(web_search_backend="local")
+        with mock.patch.object(wechat_bot, "deepseek_fetch") as df2, \
+                mock.patch.object(wechat_bot, "web_fetch",
+                                  return_value="本地正文"):
+            self.assertEqual(bot2._run_web_fetch("https://x", None), "本地正文")
+        df2.assert_not_called()
+
+
+class TestPayloadTools(unittest.TestCase):
     def _capture_bot(self, **over):
         bot = make_bot(**{"web_search_backend": "auto", **over})
         captured = []
@@ -192,16 +323,16 @@ class TestServerToolPayload(unittest.TestCase):
         bot._post_chat_completions = fake_post
         return bot, captured
 
-    def test_payload_declares_server_tools_and_reads_content(self):
+    def test_payload_declares_local_function_tools_in_auto(self):
         bot, captured = self._capture_bot()
         out = bot.call_vision_api([{"type": "text", "text": "今天天气"}])
         self.assertEqual(out["kind"], "text")
         self.assertEqual(out["content"], "搜到了")
         tools = captured[0]["tools"]
-        self.assertIn("deepseek_web_search", types_of(tools))
-        self.assertIn("deepseek_read_url", types_of(tools))
-        self.assertNotIn("web_search", fn_names(tools))
-        self.assertNotIn("web_fetch", fn_names(tools))
+        self.assertIn("web_search", fn_names(tools))
+        self.assertIn("web_fetch", fn_names(tools))
+        self.assertNotIn("deepseek_web_search", types_of(tools))
+        self.assertNotIn("deepseek_read_url", types_of(tools))
         self.assertEqual(captured[0]["tool_choice"], "auto")
 
     def test_local_mode_payload_has_local_function_tools(self):
@@ -210,7 +341,7 @@ class TestServerToolPayload(unittest.TestCase):
         self.assertIn("web_search", fn_names(captured[0]["tools"]))
         self.assertNotIn("deepseek_web_search", types_of(captured[0]["tools"]))
 
-    def test_server_tool_calls_preserved_in_tool_loop(self):
+    def test_tool_loop_web_search_uses_deepseek_api(self):
         bot = make_bot(web_search_backend="auto")
         calls = []
 
@@ -219,115 +350,64 @@ class TestServerToolPayload(unittest.TestCase):
             if len(calls) == 1:
                 return {"choices": [{"message": {
                     "content": "",
-                    "server_tool_calls": [{"index": 0, "calls": [
-                        {"type": "deepseek_web_search", "kind": "search"}]}],
-                    "annotations": [{"type": "url_citation"}],
                     "tool_calls": [{"id": "tc_1", "type": "function",
-                                    "function": {"name": "web_fetch",
-                                                 "arguments": '{"url":"https://example.com/a"}'}}],
+                                    "function": {"name": "web_search",
+                                                 "arguments": '{"query":"今天天气"}'}}],
                 }}]}
             return {"choices": [{"message": {"content": "最终回答"}}]}
 
         bot._post_chat_completions = fake_post
-        with mock.patch.object(wechat_bot, "web_fetch", return_value="页面正文"):
-            out = bot.call_vision_api([{"type": "text", "text": "查一下"}])
+        fake_results = [{"title": "天气标题", "url": "https://w.example",
+                         "snippet": "晴 25 度", "source": "DeepSeek"}]
+        with mock.patch.object(wechat_bot, "deepseek_search",
+                               return_value=fake_results) as ds:
+            out = bot.call_vision_api([{"type": "text", "text": "今天天气"}])
         self.assertEqual(out["content"], "最终回答")
         self.assertEqual(len(calls), 2)
-        asst = next(m for m in calls[1]["messages"]
-                    if m.get("role") == "assistant" and m.get("tool_calls"))
-        self.assertIn("server_tool_calls", asst, "服务端工具轨迹必须原样回传保留上下文")
-        self.assertEqual(asst["server_tool_calls"][0]["calls"][0]["type"],
-                         "deepseek_web_search")
+        ds.assert_called_once_with("今天天气", "k")
+        tool_msgs = [m for m in calls[1]["messages"] if m.get("role") == "tool"]
+        self.assertIn("天气标题", tool_msgs[0]["content"])
+        self.assertIn("DeepSeek", tool_msgs[0]["content"])
 
-    def _history_case(self, **over):
-        bot, captured = self._capture_bot(**over)
+    def test_tool_loop_web_fetch_uses_deepseek_api(self):
+        bot = make_bot(web_search_backend="auto")
+        calls = []
+
+        def fake_post(url, headers, payload, timeout, label="api", meta=None):
+            calls.append(payload)
+            if len(calls) == 1:
+                return {"choices": [{"message": {
+                    "content": "",
+                    "tool_calls": [{"id": "tc_1", "type": "function",
+                                    "function": {"name": "web_fetch",
+                                                 "arguments": '{"url":"https://a.example/a"}'}}],
+                }}]}
+            return {"choices": [{"message": {"content": "读到了"}}]}
+
+        bot._post_chat_completions = fake_post
+        with mock.patch.object(wechat_bot, "deepseek_fetch",
+                               return_value="页面正文") as df:
+            out = bot.call_vision_api([{"type": "text", "text": "看看这个链接"}])
+        self.assertEqual(out["content"], "读到了")
+        df.assert_called_once_with("https://a.example/a", "k")
+        tool_msgs = [m for m in calls[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(tool_msgs[0]["content"], "页面正文")
+
+    def test_leading_assistant_history_kept_in_auto(self):
+        """auto 模式不再裁剪历史（服务端工具声明已去掉，无顺序校验问题）。"""
+        bot, captured = self._capture_bot()
         hist = [
             {"role": "assistant", "content": "早上好呀", "time": "2026-12-14 07:01:19"},
             {"role": "assistant", "content": "早上好，还在忙嘛"},
             {"role": "user", "content": "在吗"},
             {"role": "assistant", "content": "在的"},
-            {"role": "user", "content": "昨天睡得还行"},
-            {"role": "assistant", "content": "那就好"},
         ]
         bot._get_history = lambda chat_id: list(hist)
-        out = bot.call_vision_api([{"type": "text", "text": "那后天会冷嘛"}],
-                                  chat_id="联系人甲")
-        return out, captured, hist
-
-    def test_leading_assistant_history_trimmed_for_server_tools(self):
-        out, captured, hist = self._history_case()
-        self.assertEqual(out["content"], "搜到了")
-        msgs = captured[0]["messages"]
-        non_sys = [m for m in msgs if m.get("role") != "system"]
-        self.assertEqual(non_sys[0]["role"], "user", "首条非 system 必须是 user")
-        self.assertEqual(non_sys[0]["content"], "在吗", "第一条 user 前的 assistant 全部剔除")
-        self.assertEqual([m["content"] for m in non_sys[:4]],
-                         ["在吗", "在的", "昨天睡得还行", "那就好"])
-        self.assertEqual(non_sys[4]["content"][0]["text"], "那后天会冷嘛")
-        self.assertEqual(len(hist), 6, "存储的历史保持原样")
-        # 第一条 user 之后的 assistant 前必有 user；首条之后顺序原样保留
-        self.assertEqual(non_sys[-1]["role"], "user")
-
-    def test_leading_assistant_kept_in_local_mode(self):
-        out, captured, hist = self._history_case(web_search_backend="local")
-        msgs = captured[0]["messages"]
-        non_sys = [m for m in msgs if m.get("role") != "system"]
-        self.assertEqual(non_sys[0]["role"], "assistant", "local 模式不动历史")
-        self.assertEqual(non_sys[1]["content"], "早上好，还在忙嘛")
-        self.assertEqual(len(non_sys), 7)
-
-    def test_history_all_assistant_serves_only_current_user(self):
-        bot, captured = self._capture_bot()
-        bot._get_history = lambda chat_id: [
-            {"role": "assistant", "content": "早安"},
-            {"role": "assistant", "content": "午饭吃了吗"},
-        ]
-        out = bot.call_vision_api([{"type": "text", "text": "在吗"}], chat_id="联系人甲")
-        self.assertEqual(out["content"], "搜到了")
+        bot.call_vision_api([{"type": "text", "text": "在吗"}], chat_id="联系人甲")
         non_sys = [m for m in captured[0]["messages"] if m.get("role") != "system"]
-        self.assertEqual([m["role"] for m in non_sys], ["user"])
-        self.assertEqual(non_sys[0]["content"][0]["text"], "在吗")
-
-    def test_message_order_400_log_not_blamed_on_tool_declaration(self):
-        bot = make_bot(web_search_backend="auto")
-        calls = []
-
-        def fake_post(url, headers, payload, timeout, label="api", meta=None):
-            calls.append(payload)
-            if len(calls) == 1:
-                raise ApiCallError(
-                    "HTTP 400: an assistant message must follow a user message",
-                    status=400)
-            return {"choices": [{"message": {"content": "ok"}}]}
-
-        bot._post_chat_completions = fake_post
-        with self.assertLogs("xiaoli", level="WARNING") as cm:
-            out = bot.call_vision_api([{"type": "text", "text": "查一下"}])
-        self.assertEqual(out["content"], "ok")
-        joined = "\n".join(cm.output)
-        self.assertIn("请求消息顺序非法", joined)
-        self.assertNotIn("服务端工具声明被拒", joined)
-
-    def test_400_on_server_tools_falls_back_to_local_once(self):
-        bot = make_bot(web_search_backend="auto")
-        calls = []
-
-        def fake_post(url, headers, payload, timeout, label="api", meta=None):
-            calls.append(payload)
-            if len(calls) == 1:
-                self.assertIn("deepseek_web_search", types_of(payload.get("tools") or []))
-                raise ApiCallError("HTTP 400: tools not supported", status=400)
-            return {"choices": [{"message": {"content": "本地搜索兜底回答"}}]}
-
-        bot._post_chat_completions = fake_post
-        out = bot.call_vision_api([{"type": "text", "text": "查一下"}])
-        self.assertEqual(out["content"], "本地搜索兜底回答")
-        self.assertEqual(len(calls), 2)
-        tools2 = calls[1]["tools"]
-        self.assertNotIn("deepseek_web_search", types_of(tools2))
-        self.assertNotIn("deepseek_read_url", types_of(tools2))
-        self.assertIn("web_search", fn_names(tools2))
-        self.assertIn("web_fetch", fn_names(tools2))
+        self.assertEqual(non_sys[0]["role"], "assistant")
+        self.assertEqual(non_sys[0]["content"], "[2026-12-14 07:01:19] 早上好呀")
+        self.assertEqual(len(non_sys), 5)
 
 
 if __name__ == "__main__":

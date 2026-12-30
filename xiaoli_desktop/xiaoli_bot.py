@@ -636,8 +636,12 @@ class AgentBot(WeChatBot):
         def _done(run_id, code):
             run = getattr(self, "_tianshu_run", None)
             verdict = None
+            run_usage = None
+            run_model = ""
             if run is not None and getattr(run, "run_id", None) == run_id:
                 verdict = getattr(run, "verdict", None)
+                run_usage = getattr(run, "final_usage", None)
+                run_model = str(getattr(run, "model", "") or "")
                 self._tianshu_proc = None
                 self._tianshu_run = None
             # 退出码非 0 但 result.json 为 success（天枢一错全错假失败）：
@@ -661,6 +665,12 @@ class AgentBot(WeChatBot):
                                    reason="tianshu_headless_done")
             except Exception:
                 pass
+            # 天枢累计 usage 入账（用量页）：一个任务记一条 kind=task
+            if isinstance(run_usage, dict):
+                try:
+                    self._record_tianshu_usage(run_usage, run_model)
+                except Exception:
+                    pass
             if getattr(self, "_tianshu_respawn", False):
                 self._tianshu_respawn = False
                 try:
@@ -684,6 +694,43 @@ class AgentBot(WeChatBot):
         self._tianshu_proc = run.proc
         self._tianshu_run = run
         return True, f"run={run.run_id}"
+
+    def _record_tianshu_usage(self, usage, model=""):
+        """把天枢无头任务的累计 usage 写入用量库（kind="task"）。
+
+        usage 来自 task_stream.extract_usage（天枢 turn_complete/result 的
+        累计值，input_tokens 已含 cache_read + cache_creation）；model 取
+        system init 事件的模型 id，缺失时回退天枢默认模型（剥掉 provider
+        前缀，和聊天模型同一行口径，能对上价目估算）。有 usage 就记
+        ok=True——token 是真实发生的消耗，与任务成败无关。入库失败静默，
+        返回是否写入。
+        """
+        try:
+            store = getattr(self, "usage_store", None)
+            if store is None or not isinstance(usage, dict):
+                return False
+            m = str(model or "").strip()
+            if not m:
+                try:
+                    from xiaoli_app import tianshu_cli
+                    summary = tianshu_cli.summarize_config(
+                        tianshu_cli.config_show())
+                    dm = str((summary or {}).get("default_model") or "").strip()
+                    m = dm.split(":", 1)[-1] if dm else ""
+                except Exception:
+                    m = ""
+            store.record(kind="task", model=m or "tianshu",
+                         prompt_tokens=usage.get("prompt_tokens"),
+                         completion_tokens=usage.get("completion_tokens"),
+                         ok=True, status=None,
+                         cache_hit=usage.get("cache_hit", 0),
+                         cache_miss=usage.get("cache_miss", 0),
+                         reasoning=usage.get("reasoning", 0),
+                         total_tokens=usage.get("total_tokens"),
+                         src="api")
+            return True
+        except Exception:
+            return False
 
     def _send_file(self, fpath, chat):
         """文件发送入口：按 send_mode 分派——background（默认，后台剪贴板

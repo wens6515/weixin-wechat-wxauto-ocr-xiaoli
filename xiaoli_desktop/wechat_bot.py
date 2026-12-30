@@ -31,7 +31,9 @@ from xiaoli_app.usage_store import UsageStore
 from xiaoli_app.tts import (GptSovitsClient, TtsError, strip_unspeakable,
                             synthesize_with_emotion, wav_duration_seconds)
 from xiaoli_app.web_search import (web_search, web_fetch, WebSearchError,
-                                   format_search_results)
+                                   format_search_results,
+                                   deepseek_search, deepseek_fetch,
+                                   DeepSeekSearchError, DeepSeekFetchError)
 
 
 def models_endpoint(chat_url):
@@ -118,10 +120,12 @@ logger = logging.getLogger("xiaoli")
 # 调用，但已由同一模型提供服务）。
 VISION_MODEL_DEFAULT = "deepseek-flash"
 
-# DeepSeek 服务端联网工具（2026 联网工具 API）：chat/completions 的 tools 数组
-# 里声明，搜索/抓取在服务端完成、模型自主决定是否联网，客户端不执行工具。
-# 仅官方 api.deepseek.com + deepseek-flash 系模型可用（web_search_backend=auto 时启用）。
-DEEPSEEK_SERVER_TOOL_TYPES = ("deepseek_web_search", "deepseek_read_url")
+# DeepSeek 搜索源（web_search_backend=auto 时的执行端后端）：不在请求 tools
+# 里声明服务端联网工具（deepseek_web_search / deepseek_read_url）——实测那样
+# 会让跨轮前缀缓存失效（命中率大幅下降）；模型侧始终只声明本地
+# web_search / web_fetch 函数，命中条件时工具执行改调 DeepSeek 独立
+# Search / Fetch API（xiaoli_app.web_search.deepseek_search / deepseek_fetch）。
+# 仅官方 api.deepseek.com + deepseek-flash 系模型可用。
 DEEPSEEK_SEARCH_MODELS = ("deepseek-flash", "deepseek-v4-flash",
                           "deepseek-v4-flash-vision-exp")
 
@@ -358,12 +362,18 @@ def _tool_arg(tc, key):
 
 
 def _web_search_tool_spec():
-    """本地三源联网搜索的函数工具声明（DeepSeek 服务端联网模式下不声明它）。"""
+    """联网搜索的函数工具声明。
+
+    始终以本地函数工具声明（即使 web_search_backend=auto）：DeepSeek 搜索源
+    改在工具执行端走独立 Search API（不在请求 tools 里声明服务端联网工具——
+    实测那样会让跨轮前缀缓存失效）。描述不写死引擎名——后端由
+    _run_web_search 分派（本地三源 / DeepSeek 独立搜索 API）。
+    """
     return {
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "联网搜索（搜狗/必应/百度多引擎并发）。需要实时信息"
+            "description": "联网搜索。需要实时信息"
                            "（天气/新闻/价格/赛事结果等）或拿不准的事实时调用。"
                            "query 一次只查一个主题，用简短中文短语，多个主体用"
                            "空格分开（如「云溪天气」「某高校教师名」），不要堆"
@@ -385,7 +395,7 @@ def _web_search_tool_spec():
 
 
 def _web_fetch_tool_spec():
-    """抓取网页正文的函数工具声明（DeepSeek 服务端联网模式下仍保留作深读兜底）。"""
+    """抓取网页正文的函数工具声明（本地抓取与 DeepSeek Fetch API 共用）。"""
     return {
         "type": "function",
         "function": {
@@ -704,11 +714,13 @@ class WeChatBot(MediaCaptureMixin):
         return base
 
     def _deepseek_server_search_active(self, chat_id=None):
-        """当前会话生效的卡是否满足 DeepSeek 服务端联网条件（auto 档）。
+        """当前会话生效的卡是否走 DeepSeek 搜索源（auto 档）。
 
         条件：web_search_backend == auto、端点 host 为官方 api.deepseek.com、
         纯模型名属于 deepseek-flash 系（DEEPSEEK_SEARCH_MODELS）。第三方转发
         （硅基流动等）、自定义中转、deepseek-v4-pro 等一律回落本地三源。
+        命中时：请求仍声明本地 web_search/web_fetch 函数工具，工具执行端改调
+        DeepSeek 独立 Search / Fetch API（见 _run_web_search / _run_web_fetch）。
         """
         if str(getattr(self, "web_search_backend", "local") or "local") != "auto":
             return False
@@ -725,9 +737,37 @@ class WeChatBot(MediaCaptureMixin):
             return False
         return strip_model_prefix(model) in DEEPSEEK_SEARCH_MODELS
 
+    def _search_api_key(self, chat_id=None):
+        """当前会话生效的 API Key（auto 档调 DeepSeek 搜索 API 用）。"""
+        ov = self._chat_overrides(chat_id) if chat_id else {}
+        return str(ov.get("ai_api_key")
+                   or getattr(self, "vision_api_key", "")
+                   or getattr(self, "api_key", "") or "")
+
+    def _run_web_search(self, query, chat_id=None):
+        """执行 web_search 工具：auto 命中 DeepSeek 条件时调官方独立 Search API
+        （/v1/tools/search，在工具执行端替代服务端工具声明，保前缀缓存）；
+        失败回落本地三源。"""
+        if self._deepseek_server_search_active(chat_id):
+            try:
+                return deepseek_search(query, self._search_api_key(chat_id))
+            except Exception as e:
+                logger.warning(f"[搜索] DeepSeek 搜索 API 失败（{e}），回落本地三源")
+        return web_search(query)
+
+    def _run_web_fetch(self, url, chat_id=None):
+        """执行 web_fetch 工具：auto 命中 DeepSeek 条件时调官方 Fetch API
+        （/v1/tools/fetch）；失败回落本地抓取。"""
+        if self._deepseek_server_search_active(chat_id):
+            try:
+                return deepseek_fetch(url, self._search_api_key(chat_id))
+            except Exception as e:
+                logger.warning(f"[抓取] DeepSeek 抓取 API 失败（{e}），回落本地抓取")
+        return web_fetch(url)
+
     def _search_source_note(self, chat_id=None):
         """本轮联网来源诊断文案：call_vision_api 每次请求打一行 DEBUG，测试后
-        直接 grep bot.log 的「[搜索来源]」即可核对走的是 DeepSeek 服务端联网
+        直接 grep bot.log 的「[搜索来源]」即可核对走的是 DeepSeek 搜索 API
         还是本地三源。"""
         if not self.feature_enabled(chat_id, "web_search"):
             return "联网搜索关闭（不声明搜索工具）"
@@ -743,9 +783,9 @@ class WeChatBot(MediaCaptureMixin):
             host = ""
         backend = str(getattr(self, "web_search_backend", "local") or "local")
         if self._deepseek_server_search_active(chat_id):
-            return (f"auto→DeepSeek 服务端联网（host={host} model={model}；"
-                    "声明 deepseek_web_search + deepseek_read_url，"
-                    "无本地 web_search/web_fetch 函数）")
+            return (f"auto→DeepSeek 搜索 API（host={host} model={model}；"
+                    "仍声明本地 web_search/web_fetch 函数，执行时调 "
+                    "/v1/tools/search + /v1/tools/fetch）")
         if backend == "auto":
             return (f"auto 未命中 DeepSeek 条件 → 回落本地三源"
                     f"（host={host} model={model}；声明 web_search + web_fetch 函数）")
@@ -1991,24 +2031,15 @@ class WeChatBot(MediaCaptureMixin):
                     },
                 },
             })
-        # 联网搜索工具（零配置：百度/必应/搜狗并发合并，见 xiaoli_app/web_search）。
-        # 有效开关按聊天取（feature_enabled：per-chat 覆盖优先）——关闭时
-        # 整体不声明，模型看不到就不会调用。query 描述写明真机校准的措辞
-        # 规则：多个主体用空格分开（百度/搜狗对「机构 人名」式查询精准命中，
-        # cn.bing 反而会分词失败）；并给出结果无关时的换措辞重试策略——模型
-        # 拿到垃圾结果只会硬答或放弃是此前搜索「不精确」的主因之一。
+        # 联网搜索工具：始终只声明本地函数工具（web_search / web_fetch）——
+        # DeepSeek 搜索源（auto 档命中）改在工具执行端走独立 Search / Fetch API
+        # （见 _run_web_search）。不在请求 tools 里声明 deepseek_web_search /
+        # deepseek_read_url 服务端工具：实测那样会让跨轮前缀缓存失效（命中率
+        # 大幅下降）。有效开关按聊天取（feature_enabled：per-chat
+        # 覆盖优先）——关闭时整体不声明，模型看不到就不会调用。
         if self.feature_enabled(chat_id, "web_search"):
-            if self._deepseek_server_search_active(chat_id):
-                # DeepSeek 服务端联网（auto 档命中）：只声明服务端工具，搜索/
-                # 读链接全在服务端完成；本地 web_search 与 web_fetch 函数都
-                # 不声明——留本地 web_fetch 时模型会绕开服务端联网直接抓它
-                # 猜出来的 URL（真机现象），auto 模式就名存实亡了。本地函数
-                # 只在 local 档或服务端工具被 400 拒绝的回退路径里出现。
-                tools.append({"type": "deepseek_web_search"})
-                tools.append({"type": "deepseek_read_url"})
-            else:
-                tools.append(_web_search_tool_spec())
-                tools.append(_web_fetch_tool_spec())
+            tools.append(_web_search_tool_spec())
+            tools.append(_web_fetch_tool_spec())
 
         # 深层记忆检索工具：仅启用深层记忆且有聊天上下文时声明——模型在
         # 「用户提到过去的事但自己记不清」时主动调用，避免凭空编造。
@@ -2135,15 +2166,18 @@ class WeChatBot(MediaCaptureMixin):
            {"type": "image_url", "image_url": {"url": "data:image/..."}}]
         图片块可选——无图时只含 text 块（调用方构造，本方法原样透传进 user
         消息；DeepSeek vision 限制：图片只能出现在 user 消息，system/assistant
-        带图返回 400）。消息布局（缓存友好：稳定前缀在前、每轮变化区在尾）：
-          [system 人设] → [system 回复纪律] → [历史(带[ts])] →
-          [system 重要记忆] → [system 相关记忆] → [system 当前时间] → [user content]
+        带图返回 400）。消息布局（缓存友好：稀有变化块放稳定前缀区、每轮变化区在尾）：
+          [system 人设] → [system 回复纪律] → [触发器清单 / 表情包清单 /
+          全局记忆 / 关系层 / 语音纪律 / 严格纪律（按开关注入，稀有变化）] →
+          [历史(带[ts])] → [system 重要记忆] → [system 相关记忆] →
+          [system 全局关键词命中] → [system 当前时间(+状态)] → [user content]
         人设（self.system_prompt）前置为 system 纯文本消息（空人设则不插入人设
-        system 消息）；重要记忆/相关记忆来自长记忆压缩产出（per-chat，未启用
-        或无内容时缺省），放在历史之后的尾区——压缩提交会改写重要记忆，插在
-        历史之前时每次提交都把整条「人设+历史」前缀缓存作废，挪到尾区后只
-        作废尾巴一小截；「当前时间」system 紧贴当前消息——它每秒变化，绝不能
-        插在历史之前打断缓存前缀。
+        system 消息）；表情包清单/触发器清单/全局记忆/关系层/语音与严格纪律
+        只在改配置/改库时变，放历史之前进入缓存前缀（表情包清单挪进前缀后
+        跨轮缓存命中率明显回升）；重要记忆/相关记忆来自长记忆压缩
+        产出（per-chat；相关记忆按消息关键词命中），压缩提交会改写重要记忆，
+        仍留历史之后的尾区（按实测变更频率放前缀不划算）；「当前时间」system
+        紧贴当前消息——它每秒变化。
 
         chat_id 可选（默认 None）：非空时注入重要记忆块与 _get_history(chat_id)
         近期历史（语义逐字对齐 call_chat_ai：有 time 字段带 [ts] 前缀，否则
@@ -2215,55 +2249,30 @@ class WeChatBot(MediaCaptureMixin):
                         else getattr(self, "reply_style_rules", REPLY_STYLE_RULES))
         if _reply_style:
             messages.append({"role": "system", "content": _reply_style})
-        # 工具集提前到历史注入之前算：DeepSeek 服务端联网工具启用时，接口对
-        # 消息顺序校验更严（assistant 消息前必须有 user）。历史开头可能是
-        # 主动发起留下的 assistant（更早的 user 已被近期窗口挤掉），整条请求
-        # 会被 400 "an assistant message must follow a user message" 拒绝。
-        # 命中服务端工具时，本次请求跳过第一条 user 之前的 assistant 历史
-        # （只影响本次 payload，不动存储；local 模式路径保持原样）。
-        tools = self._vision_tools(chat_id, tool_only=tool_only,
-                                   force_no_reply=force_no_reply)
-        _ds_strict_hist = any(
-            isinstance(t, dict) and t.get("type") in DEEPSEEK_SERVER_TOOL_TYPES
-            for t in tools)
-        if chat_id:
-            # 历史注入：语义逐字对齐 call_chat_ai（system 之后、user 之前；
-            # 有 time 字段带 [ts] 前缀，否则原文；不重排——_get_history 返回
-            # 列表本身已按时间有序）
-            _hist = self._get_history(chat_id)
-            if _ds_strict_hist:
-                _first_user = next((i for i, h in enumerate(_hist)
-                                    if h.get("role") == "user"), None)
-                _hist = _hist[_first_user:] if _first_user is not None else []
-            for h in _hist:
-                if "time" in h:
-                    ts = h["time"]
-                    msg_content = f"[{ts}] {h['content']}"
-                else:
-                    msg_content = h['content']
-                messages.append({"role": h["role"], "content": msg_content})
-        # 重要记忆（压缩产出）在历史之后的尾区：缓存布局见 docstring
-        important = self._important_block(chat_id) if chat_id else None
-        if important:
-            messages.append({"role": "system", "content": important})
-        if related_memory:
-            messages.append({"role": "system", "content": related_memory})
-        # 全局记忆（开关开启时）：重要记忆块 + 关键词索引命中块，都在
-        # per-chat 注入之后的尾区——全局内容变化只作废后缀，不打碎前缀缓存
+        # ---- 稳定前缀区（稀有变化块）----
+        # 这些块只在改配置/改库时变，放历史之前跟着「人设+回复风格」一起被
+        # 前缀缓存命中；变一次当轮整条前缀失效，但频率远低于每轮收益。
+        # 布局：[人设][回复风格][触发器清单][表情包清单][全局记忆][关系层]
+        #       [语音纪律][严格纪律][历史] → 尾区：[重要记忆][相关记忆]
+        #       [全局关键词命中][时间+状态][当前消息]
+        # eager 态触发器清单（manage_reminder 配套）：创建/取消/修改才变
+        if chat_id and str(getattr(self, "model_trigger_manage", "off")
+                           or "off") == "eager":
+            listing = self._active_triggers_brief(chat_id)
+            if listing:
+                messages.append({"role": "system", "content": listing})
+        # catalog 态表情包清单：改表情包库/重打标才变（尾区原本最大的块）
+        if chat_id and str(getattr(self, "sticker_mode", "off")
+                           or "off") == "catalog":
+            cat = self._sticker_catalog_text()
+            if cat:
+                messages.append({"role": "system", "content": cat})
+        # 全局记忆常驻块：手动编辑才变
         global_block = self._global_memory_block()
         if global_block:
             messages.append({"role": "system", "content": global_block})
-        _g_text = ""
-        if isinstance(content, list):
-            _g_text = next(
-                (b.get("text") for b in content
-                 if isinstance(b, dict) and b.get("type") == "text"), "") or ""
-        _g_related = self._match_global_memory(_g_text)
-        if _g_related:
-            messages.append({"role": "system", "content": _g_related})
-        # 关系状态层（默认关，用户定案）：尾区注入，绝不进「人设+历史」稳定
-        # 前缀。签名（档位/话题/基调）没变只注一行短标记，变了才换长文案——
-        # 关系演化以天计，长文案几天才出现一次，缓存基本不掉。签名记忆只存
+        # 关系状态层（默认关，用户定案）：按天演化、变化极慢——签名
+        # （档位/话题/基调）没变只注一行短标记，变了才换长文案。签名记忆只存
         # 内存（_rel_inject_sig），重启后第一次注长文案无伤大雅。
         if chat_id:
             try:
@@ -2282,47 +2291,59 @@ class WeChatBot(MediaCaptureMixin):
                     self._rel_inject_sig = dict(
                         getattr(self, "_rel_inject_sig", {}) or {})
                     self._rel_inject_sig[chat_id] = _rel_sig
-        # 当前时间与状态层已移到所有可选尾区块之后（见下方「时间 + 状态」），
-        # 让它们真正紧贴当前消息。
-        # eager 态触发器清单注入（manage_reminder 配套）：尾区——清单变化
-        # 极少（创建/取消才变），放这里不打碎「人设+历史」前缀缓存；模型拿到
-        # id 后取消/修改可一轮完成，还能主动说出已有约定。
-        if chat_id and str(getattr(self, "model_trigger_manage", "off")
-                           or "off") == "eager":
-            listing = self._active_triggers_brief(chat_id)
-            if listing:
-                messages.append({"role": "system", "content": listing})
-        # catalog 态表情包清单注入（同一尾区语义：清单只在库变化时变）
-        if chat_id and str(getattr(self, "sticker_mode", "off")
-                           or "off") == "catalog":
-            cat = self._sticker_catalog_text()
-            if cat:
-                messages.append({"role": "system", "content": cat})
         # always 语音模式纪律：每条回复必须经 send_voice 发出（模型挑情绪的
-        # 唯一通道）。放当前时间之后、user 之前——它不随轮次变化，且位于
-        # 每秒变化的时间消息之后，不影响缓存前缀。模式取该聊天的语音有效
-        # 状态（voice_state：per-chat 覆盖优先，缺省跟随全局）；配置校验用
-        # _voice_profile_ready（不含模式——单聊强制开时全局可为 off）。
+        # 唯一通道）。配置静态。模式取该聊天的语音有效状态（voice_state：
+        # per-chat 覆盖优先，缺省跟随全局）；配置校验用 _voice_profile_ready
+        # （不含模式——单聊强制开时全局可为 off）。
         voice_profile = self._voice_profile_ready()
         v_state = self.voice_state(chat_id)
         if voice_profile is not None and v_state == "always":
             messages.append({"role": "system", "content": ALWAYS_VOICE_RULES})
-        # content=None = 无当前来信（旧调用形态）：消息列表以 system 结尾。
-        # 主动发起已改为把「距上次聊天 X」作为 user 文本传入——thinking
-        # 模型不接受「以 system 结尾并续写 assistant」的形状。
+        # 严格工具纪律：常驻提示「工具是唯一出口」，配置静态。
         if strict and chat_id is not None:
-            # 严格工具纪律放尾区 user 之前：常驻提示「工具是唯一出口」，
-            # 不随轮次变化，不影响前缀缓存。
             messages.append({"role": "system", "content": TOOL_REPLY_RULES})
-        # 时间 + 状态（用户定案 A2）：合并成一条 system，放在所有可选尾区块
-        # （触发器清单/表情包清单/语音纪律/工具纪律）之后、user 之前——真正
-        # 紧贴决策点。旧布局里状态后面还夹着 1~3 条 system，且是描述性长句，
-        # 模型基本当背景噪声。两块都逐轮变化，本来就在缓存尾巴。
+        # 工具声明按开关逐项注入（_vision_tools：单一事实源）
+        tools = self._vision_tools(chat_id, tool_only=tool_only,
+                                   force_no_reply=force_no_reply)
+        if chat_id:
+            # 历史注入：语义逐字对齐 call_chat_ai（system 之后、user 之前；
+            # 有 time 字段带 [ts] 前缀，否则原文；不重排——_get_history 返回
+            # 列表本身已按时间有序）
+            for h in self._get_history(chat_id):
+                if "time" in h:
+                    ts = h["time"]
+                    msg_content = f"[{ts}] {h['content']}"
+                else:
+                    msg_content = h['content']
+                messages.append({"role": h["role"], "content": msg_content})
+        # ---- 尾区（每轮变化的块）----
+        # 重要记忆（压缩产出）：压缩提交会改写它（活跃会话约每天 1 次）——
+        # 放历史之前会让每次提交作废整条历史前缀，按实测频率不划算，留尾区。
+        important = self._important_block(chat_id) if chat_id else None
+        if important:
+            messages.append({"role": "system", "content": important})
+        # 相关记忆：本消息关键词命中才出现，每条消息都可能变
+        if related_memory:
+            messages.append({"role": "system", "content": related_memory})
+        # 全局关键词命中块：同样随本消息变
+        _g_text = ""
+        if isinstance(content, list):
+            _g_text = next(
+                (b.get("text") for b in content
+                 if isinstance(b, dict) and b.get("type") == "text"), "") or ""
+        _g_related = self._match_global_memory(_g_text)
+        if _g_related:
+            messages.append({"role": "system", "content": _g_related})
+        # 时间 + 状态（用户定案 A2）：合并成一条 system，紧贴 user 之前——
+        # 每秒/每轮都在变，必须在缓存最尾。
         _tail_parts = [f"当前时间：{time.strftime('%Y-%m-%d %H:%M:%S')}"]
         _persona = self._persona_state_block(chat_id)
         if _persona:
             _tail_parts.append(_persona)
         messages.append({"role": "system", "content": "\n".join(_tail_parts)})
+        # content=None = 无当前来信（旧调用形态）：消息列表以 system 结尾。
+        # 主动发起已改为把「距上次聊天 X」作为 user 文本传入——thinking
+        # 模型不接受「以 system 结尾并续写 assistant」的形状。
         if content is not None:
             messages.append({"role": "user", "content": content})
         with self._model_lock:
@@ -2381,52 +2402,14 @@ class WeChatBot(MediaCaptureMixin):
         retry_on_text = strict and bool(getattr(self, "tool_reply_retry", True))
         reply_expected = not tool_only
         repaired = False
-        _ds_fallback_done = False
 
         try:
             for _round in range(VISION_TOOL_ROUNDS):
-                try:
-                    data = self._post_chat_completions(
-                        ov.get("ai_api_url") or self.vision_api_url, headers,
-                        payload, 60, label="vision",
-                        meta={"kind": "vision", "model": model,
-                              "messages": messages})
-                except ApiCallError as _e:
-                    _tools_now = payload.get("tools") or []
-                    _has_ds = any(
-                        isinstance(t, dict) and t.get("type") in DEEPSEEK_SERVER_TOOL_TYPES
-                        for t in _tools_now)
-                    if (not _ds_fallback_done and getattr(_e, "status", None) == 400
-                            and _has_ds):
-                        # 服务端联网工具声明被官方接口拒绝（参数/能力不匹配）：
-                        # 本次请求去掉服务端工具、补回本地 web_search/web_fetch
-                        # 重试一次；400 未产生生成，不重复计费。
-                        _ds_fallback_done = True
-                        _kept = [t for t in _tools_now
-                                 if not (isinstance(t, dict)
-                                         and t.get("type") in DEEPSEEK_SERVER_TOOL_TYPES)]
-                        _names = {str(((t or {}).get("function") or {}).get("name") or "")
-                                  for t in _kept
-                                  if isinstance(t, dict) and t.get("type") == "function"}
-                        if "web_search" not in _names:
-                            _kept.append(_web_search_tool_spec())
-                        if "web_fetch" not in _names:
-                            _kept.append(_web_fetch_tool_spec())
-                        payload["tools"] = _kept
-                        if _kept:
-                            payload["tool_choice"] = "auto"
-                        if "must follow a user message" in str(_e):
-                            # 这是消息顺序问题（历史开头缺 user），不是工具
-                            # 声明被拒；本地工具链路不校验这一条，回落仍可重试
-                            logger.warning(
-                                f"[DeepSeek联网] 请求消息顺序非法（{_e}），"
-                                "本次请求回落本地工具重试")
-                        else:
-                            logger.warning(
-                                f"[DeepSeek联网] 服务端工具声明被拒（{_e}），"
-                                "本次请求回落本地三源搜索重试")
-                        continue
-                    raise
+                data = self._post_chat_completions(
+                    ov.get("ai_api_url") or self.vision_api_url, headers,
+                    payload, 60, label="vision",
+                    meta={"kind": "vision", "model": model,
+                          "messages": messages})
                 choices = data.get("choices", [])
                 if not choices:
                     if actions:
@@ -2435,12 +2418,6 @@ class WeChatBot(MediaCaptureMixin):
                     logger.warning("视觉模型返回无 choices")
                     return None
                 message = choices[0].get("message", {}) or {}
-                _srv_calls = message.get("server_tool_calls") or []
-                if _srv_calls:
-                    _n_calls = sum(len((s or {}).get("calls") or [])
-                                   for s in _srv_calls if isinstance(s, dict))
-                    logger.info(f"[DeepSeek联网] 服务端工具调用 "
-                                f"{len(_srv_calls)} 步 / {_n_calls} 次")
                 tool_calls = message.get("tool_calls") or []
                 if not tool_calls:
                     content = strip_reply_prefix(
@@ -2482,9 +2459,6 @@ class WeChatBot(MediaCaptureMixin):
                             _rc = message.get("reasoning_content")
                             if isinstance(_rc, str) and _rc:
                                 _retry_msg["reasoning_content"] = _rc
-                            _stc = message.get("server_tool_calls")
-                            if _stc:
-                                _retry_msg["server_tool_calls"] = _stc
                             messages.append(_retry_msg)
                             messages.append({"role": "system",
                                              "content": TOOL_REPLY_RETRY_HINT})
@@ -2533,11 +2507,6 @@ class WeChatBot(MediaCaptureMixin):
                 _rc = message.get("reasoning_content")
                 if isinstance(_rc, str) and _rc:
                     assistant_msg["reasoning_content"] = _rc
-                _stc = message.get("server_tool_calls")
-                if _stc:
-                    # DeepSeek 服务端联网：多轮工具循环里回传 server_tool_calls，
-                    # 保留前一步读过的网页上下文（文档：丢弃仍可跑但上下文丢失）
-                    assistant_msg["server_tool_calls"] = _stc
                 messages.append(assistant_msg)
                 _actions_before = len(actions)
                 for tc in tool_calls:
@@ -2549,8 +2518,8 @@ class WeChatBot(MediaCaptureMixin):
                         else:
                             try:
                                 tool_text = format_search_results(
-                                    query, web_search(query))
-                            except WebSearchError as e:
+                                    query, self._run_web_search(query, chat_id))
+                            except (WebSearchError, DeepSeekSearchError) as e:
                                 tool_text = f"搜索暂时不可用：{e}"
                         logger.info(f"[搜索] {query!r} -> {tool_text[:80]}")
                     elif name == "recall_memory":
@@ -2677,7 +2646,7 @@ class WeChatBot(MediaCaptureMixin):
                             tool_text = "web_fetch 参数缺少 url"
                         else:
                             try:
-                                tool_text = web_fetch(url)
+                                tool_text = self._run_web_fetch(url, chat_id)
                             except Exception as e:
                                 tool_text = f"网页抓取失败：{e}"
                         logger.info(f"[抓取] {url[:60]} -> {tool_text[:60]}")
@@ -2768,9 +2737,9 @@ class WeChatBot(MediaCaptureMixin):
             decorated = f"私聊 - {sender_name}：{user_msg}" if sender_name else f"私聊：{user_msg}"
         current_time = time.strftime("%Y-%m-%d %H:%M:%S")
         # 消息布局（缓存友好，与 call_vision_api 对齐）：稳定前缀在前
-        # （人设 → 回复纪律），每轮变化区在尾（历史 → 重要记忆 → 相关记忆
-        # → 当前时间 → 当前消息）。重要记忆在历史之后的尾区——压缩提交
-        # 改写它时只作废尾巴，不打碎「人设+历史」前缀缓存。
+        # （人设 → 回复纪律 → 全局记忆常驻块），每轮变化区在尾（历史 →
+        # 重要记忆 → 相关记忆 → 当前时间 → 当前消息）。重要记忆仍留尾区——
+        # 压缩提交改写它时只作废尾巴，不打碎「人设+历史」前缀缓存。
         messages = [
             {"role": "system",
              "content": ov.get("system_prompt") or self.system_prompt},
@@ -2781,6 +2750,11 @@ class WeChatBot(MediaCaptureMixin):
                         else getattr(self, "reply_style_rules", REPLY_STYLE_RULES))
         if _reply_style:
             messages.append({"role": "system", "content": _reply_style})
+        # 全局记忆注入（开关开启时）：与 call_vision_api 同一位置（稳定前缀区，
+        # 历史之前；手动编辑才变）；降级/触发器回递链路的全局上下文不断档
+        global_block = self._global_memory_block()
+        if global_block:
+            messages.append({"role": "system", "content": global_block})
         for h in self._get_history(chat_id):
             if "time" in h:
                 ts = h["time"]
@@ -2794,11 +2768,6 @@ class WeChatBot(MediaCaptureMixin):
         related = self._match_related_memory(chat_id, user_msg)
         if related:
             messages.append({"role": "system", "content": related})
-        # 全局记忆注入（开关开启时）：与 call_vision_api 同一尾区位置，
-        # 降级/触发器回递链路的全局上下文不断档
-        global_block = self._global_memory_block()
-        if global_block:
-            messages.append({"role": "system", "content": global_block})
         g_related = self._match_global_memory(user_msg)
         if g_related:
             messages.append({"role": "system", "content": g_related})

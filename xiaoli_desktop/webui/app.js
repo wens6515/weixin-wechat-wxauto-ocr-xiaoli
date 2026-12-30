@@ -1343,15 +1343,15 @@ const PRESETS = [
   { id: "deepseek", name: "DeepSeek 深度求索", base_url: "https://api.deepseek.com/v1/chat/completions",
     models: ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"] },
   { id: "zhipu", name: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-    models: ["zhipu:glm-5.3", "zhipu:glm-5.3-flash"] },
+    models: ["zhipu:glm-5.4", "zhipu:glm-5.3-flash"] },
   { id: "qwen", name: "通义千问", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    models: ["qwen:qwen3.8-max", "qwen:qwen3.8-flash"] },
+    models: ["qwen:qwen4-max", "qwen:qwen3.8-flash"] },
   { id: "kimi", name: "月之暗面 Kimi", base_url: "https://api.moonshot.cn/v1/chat/completions",
-    models: ["kimi:kimi-k3.1-pro", "kimi:kimi-k3"] },
+    models: ["kimi:kimi-k3.1-pro", "kimi:kimi-k3.2-flash"] },
   { id: "doubao", name: "豆包（火山引擎）", base_url: "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
-    models: ["doubao:doubao-seed-2.1-pro", "doubao:doubao-seed-2.1-turbo"] },
+    models: ["doubao:doubao-seed-2-1-pro-260915", "doubao:doubao-seed-2-2-turbo-261215", "doubao:doubao-seed-2-1-lite-260915"] },
   { id: "siliconflow", name: "硅基流动 SiliconFlow", base_url: "https://api.siliconflow.cn/v1/chat/completions",
-    models: ["siliconflow:deepseek-ai/deepseek-v4-flash-0731", "siliconflow:deepseek-ai/deepseek-v4-pro"] },
+    models: ["siliconflow:deepseek-ai/DeepSeek-V4.1-Flash", "siliconflow:deepseek-ai/deepseek-v4-pro"] },
 ];
 async function loadModels() {
   const r = await API.get_providers();
@@ -2616,7 +2616,7 @@ $("#webSearchSrcSeg").addEventListener("click", async (e) => {
     b.classList.toggle("active", b.dataset.v === v));
   $("#webSearchAutoHint").hidden = v !== "auto";
   toast(v === "auto"
-    ? "已切到自动：DeepSeek 官方模型走服务端联网；注意该请求的 temperature / top_p 会被服务端忽略"
+    ? "已切到自动：DeepSeek 官方模型走 DeepSeek 官方搜索 API（按次计费）；请求不声明服务端联网工具，不影响缓存"
     : "已切回仅本地三源搜索", "ok");
 });
 async function saveProxy() {

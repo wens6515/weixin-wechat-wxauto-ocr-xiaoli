@@ -34,13 +34,24 @@ class TestPriceFor(unittest.TestCase):
     def test_current_models_present(self):
         for m in ("deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro",
                   "deepseek-v4-flash-vision-exp",
-                  "glm-5.3", "glm-5.3-flash", "kimi-k3.1-pro", "kimi-k3",
-                  "qwen3.8-max", "qwen3.8-flash",
+                  "glm-5.4", "glm-5.3", "glm-5.3-flash",
+                  "kimi-k3.1-pro", "kimi-k3.2-flash", "kimi-k3",
+                  "qwen4-max", "qwen3.8-max", "qwen3.8-flash",
+                  "doubao-seed-2-1-pro-260915", "doubao-seed-2-2-turbo-261215",
+                  "doubao-seed-2-1-lite-260915",
                   "doubao-seed-2.1-pro", "doubao-seed-2.1-turbo",
                   "doubao-seed-evolving", "doubao-seed-2.0-mini",
+                  "deepseek-ai/DeepSeek-V4.1-Flash",
                   "deepseek-ai/deepseek-v4-flash-0731",
                   "deepseek-ai/deepseek-v4-pro"):
             self.assertIsNotNone(pricing.price_for(m), m)
+
+    def test_preset_models_all_priced(self):
+        """预设模型全部有现行价目（快捷添加选中的模型不会落进无价目）。"""
+        from xiaoli_app import config_store
+        for prov in config_store.PRESET_PROVIDERS:
+            for m in prov["models"]:
+                self.assertIsNotNone(pricing.price_for(m), m)
 
     def test_outdated_models_removed(self):
         """旧型号/表外模型 → 无价目（只计 token 不给估算，用户定案）。"""
@@ -108,10 +119,47 @@ class TestEstimateCost(unittest.TestCase):
             cache_hit_tokens=0, ts=OFF_TS), 36.0)
 
     def test_cache_hit_fallback_to_input_price(self):
-        """无公开缓存价的模型（doubao-seed-2.1-turbo）命中按全价保守计。"""
+        """无公开缓存价的模型（doubao-seed-evolving）命中按全价保守计。"""
         self.assertAlmostEqual(pricing.estimate_cost(
-            "doubao-seed-2.1-turbo", 1_000_000, 0,
-            cache_hit_tokens=1_000_000, ts=PEAK_DS), 3.0)
+            "doubao-seed-evolving", 1_000_000, 0,
+            cache_hit_tokens=1_000_000, ts=PEAK_DS), 6.0)
+
+    def test_new_models_prices(self):
+        """新一代型号价目：GLM-5.4 / qwen4-max / kimi-k3.2-flash / 豆包 2.1-2.2
+        / 硅基流动 DeepSeek-V4.1-Flash。"""
+        # glm-5.4 与 glm-5.3 同价（miss 1M×8 + out 1M×28）
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "glm-5.4", 1_000_000, 1_000_000, cache_hit_tokens=0,
+            ts=PEAK_DS), 36.0)
+        # qwen4-max：miss 1M×10 + hit 1M×0.5 + out 1M×30
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "qwen4-max", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=PEAK_DS), 40.5)
+        # kimi-k3.2-flash：miss 1M×2 + hit 1M×0.04 + out 1M×8
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "kimi-k3.2-flash", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=PEAK_DS), 10.04)
+        # 豆包 2.1-pro-260915 / 2.2-turbo-261215 / 2.1-lite-260915
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "doubao-seed-2-1-pro-260915", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=PEAK_DS), 37.2)
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "doubao-seed-2-2-turbo-261215", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=PEAK_DS), 18.15)
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "doubao-seed-2-1-lite-260915", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=PEAK_DS), 3.66)
+        # 硅基流动 DeepSeek-V4.1-Flash：高峰 miss 1M×2 + hit 1M×0.04 + out 1M×8
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "deepseek-ai/DeepSeek-V4.1-Flash", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=PEAK_SF), 10.04)
+        # 空闲（2-8 点）减半 1 + 0.02 + 4
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "deepseek-ai/DeepSeek-V4.1-Flash", 2_000_000, 1_000_000,
+            cache_hit_tokens=1_000_000, ts=OFF_TS), 5.02)
+        # 带厂商前缀的写法也能命中（价格查询剥前缀）
+        self.assertIsNotNone(pricing.price_for("qwen:qwen4-max"))
+        self.assertIsNotNone(pricing.price_for("siliconflow:deepseek-ai/DeepSeek-V4.1-Flash"))
 
     def test_various_models(self):
         # kimi-k3.1-pro：miss 1M×13 + hit 1M×1.3 + out 1M×68

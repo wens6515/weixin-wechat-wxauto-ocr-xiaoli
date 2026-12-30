@@ -16,7 +16,7 @@
 """
 import time
 
-PRICE_TABLE_VERSION = 3
+PRICE_TABLE_VERSION = 4
 
 # 单位：元 / 百万 token。来源：各平台官方定价页现行价；覆盖字段 price_overrides：
 # {"模型名": {"input": ..., "cache_hit": ..., "output": ..., "off": {...}}}
@@ -43,22 +43,36 @@ PRICES = {
         "off": {"input": 4.5, "cache_hit": 0.15, "output": 13.5},
         "peak": _DS_PEAK,
     },
-    # 智谱 BigModel（glm-5.3 与前代同价；flash 缓存命中 0.23 为现行刊例）
+    # 智谱 BigModel（GLM-5.4 为当前旗舰，与 GLM-5.3 同价；flash 缓存命中 0.23
+    # 为现行刊例。glm-5.3 条目保留——并行在售，老配置仍可估算）
+    "glm-5.4": {"input": 8.0, "cache_hit": 2.0, "output": 28.0},
     "glm-5.3": {"input": 8.0, "cache_hit": 2.0, "output": 28.0},
     "glm-5.3-flash": {"input": 0.8, "cache_hit": 0.23, "output": 2.8},
-    # 月之暗面 Kimi 开放平台（K3.1-pro 为当前旗舰；K3 并行在售）
+    # 月之暗面 Kimi 开放平台（K3.1-pro 为当前旗舰；K3.2 Flash 为首款 Flash
+    # 模型 2/8/缓存 0.04；K3 并行在售）
+    "kimi-k3.2-flash": {"input": 2.0, "cache_hit": 0.04, "output": 8.0},
     "kimi-k3.1-pro": {"input": 13.0, "cache_hit": 1.30, "output": 68.0},
     "kimi-k3": {"input": 20.0, "cache_hit": 2.0, "output": 100.0},
-    # 通义百炼（Qwen3.8 系列，中国站价格）
+    # 通义百炼（Qwen4-Max 为当前旗舰；Qwen3.8 系列并行在售；中国站价格）
+    "qwen4-max": {"input": 10.0, "cache_hit": 0.5, "output": 30.0},
     "qwen3.8-max": {"input": 12.0, "cache_hit": 1.5, "output": 36.0},
     "qwen3.8-flash": {"input": 0.8, "cache_hit": 0.1, "output": 2.7},
-    # 火山方舟（豆包当前主推 Seed 2.1 家族；turbo 无公开缓存价 → 命中按
-    # 全价保守计。旧名 seed-evolving/2.0-mini 条目保留——老配置仍可估算）
+    # 火山方舟（Seed 2.1 Pro/Lite 与 Seed 2.2 Turbo 当前在售；官方模型 ID
+    # 带日期版本号。旧点号名/seed-evolving/2.0-mini 条目保留——老配置仍可估算）
+    "doubao-seed-2-1-pro-260915": {"input": 6.0, "cache_hit": 1.2, "output": 30.0},
+    "doubao-seed-2-2-turbo-261215": {"input": 3.0, "cache_hit": 0.15, "output": 15.0},
+    "doubao-seed-2-1-lite-260915": {"input": 0.8, "cache_hit": 0.16, "output": 2.7},
     "doubao-seed-2.1-pro": {"input": 6.0, "cache_hit": 1.2, "output": 30.0},
-    "doubao-seed-2.1-turbo": {"input": 3.0, "output": 15.0},
+    "doubao-seed-2.1-turbo": {"input": 3.0, "cache_hit": 0.6, "output": 15.0},
     "doubao-seed-evolving": {"input": 6.0, "output": 30.0},
     "doubao-seed-2.0-mini": {"input": 0.2, "output": 2.0},
-    # 硅基流动（只收 v4 系列；高峰=每日 0-2 点、8-24 点，空闲=2-8 点）
+    # 硅基流动（高峰=每日 0-2 点、8-24 点，空闲=2-8 点；V4.1-Flash 现行价
+    # 与 DeepSeek 官方 Flash 同档，旧 0731 条目保留供老配置估算）
+    "deepseek-ai/DeepSeek-V4.1-Flash": {
+        "input": 2.0, "cache_hit": 0.04, "output": 8.0,
+        "off": {"input": 1.0, "cache_hit": 0.02, "output": 4.0},
+        "peak": _SF_PEAK,
+    },
     "deepseek-ai/deepseek-v4-flash-0731": {
         "input": 3.0, "cache_hit": 0.30, "output": 9.0,
         "off": {"input": 1.5, "cache_hit": 0.15, "output": 4.5},

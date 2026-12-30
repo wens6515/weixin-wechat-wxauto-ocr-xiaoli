@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -243,6 +244,164 @@ class TestBridgeInstructions(unittest.TestCase):
             self.assertTrue(setup.ensure_bridge_instructions(d, cfg, text="自定义指令"))
             with open(p, encoding="utf-8") as f:
                 self.assertEqual(f.read().strip(), "自定义指令")
+
+
+class TestTaskUsage(unittest.TestCase):
+    """天枢累计 usage 归一化：turn_complete / result 的 usage → 用量库口径。"""
+
+    def test_turn_complete_usage_normalized(self):
+        ev = {"type": "turn_complete", "turn": 2, "is_final": False,
+              "usage": {"input_tokens": 344417, "output_tokens": 1940,
+                        "cache_read_input_tokens": 335485,
+                        "cache_creation_input_tokens": 8932,
+                        "reasoning_tokens": 570}}
+        u = task_stream.extract_usage(ev)
+        self.assertEqual(u["prompt_tokens"], 344417)
+        self.assertEqual(u["completion_tokens"], 1940)
+        self.assertEqual(u["cache_hit"], 335485)
+        self.assertEqual(u["cache_miss"], 8932)
+        self.assertEqual(u["reasoning"], 570)
+        self.assertEqual(u["total_tokens"], 344417 + 1940)
+
+    def test_result_usage_also_accepted(self):
+        ev = {"type": "result", "is_error": False,
+              "usage": {"input_tokens": 645257, "output_tokens": 5244,
+                        "cache_read_input_tokens": 629373,
+                        "cache_creation_input_tokens": 15884,
+                        "reasoning_tokens": 1671}}
+        u = task_stream.extract_usage(ev)
+        self.assertEqual(u["prompt_tokens"], 645257)
+        self.assertEqual(u["cache_hit"], 629373)
+        self.assertEqual(u["cache_miss"], 15884)
+        self.assertEqual(u["total_tokens"], 645257 + 5244)
+
+    def test_events_without_usage_return_none(self):
+        self.assertIsNone(task_stream.extract_usage({"type": "text_delta", "text": "x"}))
+        self.assertIsNone(task_stream.extract_usage({"type": "turn_complete"}))
+        self.assertIsNone(task_stream.extract_usage({"type": "result", "usage": {}}))
+        self.assertIsNone(task_stream.extract_usage({"type": "result", "usage": "x"}))
+        self.assertIsNone(task_stream.extract_usage(None))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows 批处理假 rivet 仅在 Windows 跑")
+class TestHeadlessRunUsage(unittest.TestCase):
+    """HeadlessRun 从事件流抓模型名与最终累计 usage（供用量入库）。"""
+
+    def test_captures_model_and_final_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fake_rivet.py")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(
+                    "import sys, json\n"
+                    "print(json.dumps({'type':'system','subtype':'init','model':'deepseek-flash','cwd':'.'}), flush=True)\n"
+                    "print(json.dumps({'type':'turn_complete','turn':1,'is_final':False,'usage':{'input_tokens':100,'output_tokens':10,'cache_read_input_tokens':64,'cache_creation_input_tokens':36,'reasoning_tokens':5}}), flush=True)\n"
+                    "print(json.dumps({'type':'turn_complete','turn':2,'is_final':True,'usage':{'input_tokens':300,'output_tokens':20,'cache_read_input_tokens':280,'cache_creation_input_tokens':20,'reasoning_tokens':7}}), flush=True)\n"
+                    "print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'done','usage':{'input_tokens':300,'output_tokens':20,'cache_read_input_tokens':280,'cache_creation_input_tokens':20,'reasoning_tokens':7}}), flush=True)\n")
+            fake_cmd = os.path.join(d, "rivet.cmd")
+            with open(fake_cmd, "w", encoding="mbcs") as f:
+                f.write('@"%s" "%s" %%*\n' % (sys.executable, fake))
+            store = task_stream.TaskStreamStore(os.path.join(d, "stream.jsonl"))
+            ev_done = threading.Event()
+            run = task_stream.HeadlessRun(
+                fake_cmd, d, "开始处理", store=store, task_id="U1",
+                on_done=lambda rid, code: ev_done.set()).start()
+            self.assertTrue(ev_done.wait(30), "假 rivet 未在超时内退出")
+            self.assertEqual(run.model, "deepseek-flash")
+            self.assertEqual(run.final_usage["prompt_tokens"], 300)
+            self.assertEqual(run.final_usage["cache_hit"], 280)
+            self.assertEqual(run.final_usage["cache_miss"], 20)
+            self.assertEqual(run.final_usage["completion_tokens"], 20)
+            self.assertEqual(run.final_usage["reasoning"], 7)
+
+
+class TestTaskUsageRecord(unittest.TestCase):
+    """天枢累计 usage → 用量库（kind=task），并进入 summary 汇总。"""
+
+    def test_record_task_usage_into_store(self):
+        from xiaoli_app.usage_store import UsageStore, hit_ratio
+        from xiaoli_bot import AgentBot
+        with tempfile.TemporaryDirectory() as d:
+            store = UsageStore(os.path.join(d, "usage.db"))
+            bot = AgentBot.__new__(AgentBot)
+            bot.usage_store = store
+            u = {"prompt_tokens": 645257, "completion_tokens": 5244,
+                 "cache_hit": 629373, "cache_miss": 15884,
+                 "reasoning": 1671, "total_tokens": 650501}
+            self.assertTrue(bot._record_tianshu_usage(u, "deepseek-flash"))
+            recs = store.load_records()
+            self.assertEqual(len(recs), 1)
+            r = recs[0]
+            self.assertEqual(r["kind"], "task")
+            self.assertEqual(r["model"], "deepseek-flash")
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["prompt_tokens"], 645257)
+            self.assertEqual(r["cache_hit"], 629373)
+            self.assertEqual(r["cache_miss"], 15884)
+            self.assertEqual(r["reasoning"], 1671)
+            s = store.summary(days=1)
+            self.assertEqual(s["total"]["prompt"], 645257)
+            self.assertEqual(s["today"]["calls"], 1)
+            self.assertAlmostEqual(hit_ratio(s["total"]),
+                                   629373 / 645257, places=3)
+
+    def test_record_task_usage_guards(self):
+        from xiaoli_bot import AgentBot
+        bot = AgentBot.__new__(AgentBot)
+        self.assertFalse(bot._record_tianshu_usage({"prompt_tokens": 1}))
+        bot.usage_store = None
+        self.assertFalse(bot._record_tianshu_usage({"prompt_tokens": 1}))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows 批处理假 rivet 仅在 Windows 跑")
+class TestHeadlessLaunchRecordsUsage(unittest.TestCase):
+    """_launch_tianshu_headless 收尾回调把天枢用量写进 usage_store。"""
+
+    def test_launch_records_task_usage(self):
+        from xiaoli_app.usage_store import UsageStore
+        from xiaoli_bot import AgentBot
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fake_rivet.py")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(
+                    "import sys, json, time\n"
+                    "time.sleep(0.5)\n"
+                    "print(json.dumps({'type':'system','subtype':'init','model':'deepseek-flash','cwd':'.'}), flush=True)\n"
+                    "print(json.dumps({'type':'turn_complete','turn':1,'is_final':True,'usage':{'input_tokens':1200,'output_tokens':80,'cache_read_input_tokens':1152,'cache_creation_input_tokens':48,'reasoning_tokens':20}}), flush=True)\n"
+                    "print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'done','usage':{'input_tokens':1200,'output_tokens':80,'cache_read_input_tokens':1152,'cache_creation_input_tokens':48,'reasoning_tokens':20}}), flush=True)\n")
+            fake_cmd = os.path.join(d, "rivet.cmd")
+            with open(fake_cmd, "w", encoding="mbcs") as f:
+                f.write('@"%s" "%s" %%*\n' % (sys.executable, fake))
+            store = UsageStore(os.path.join(d, "usage.db"))
+            bot = AgentBot.__new__(AgentBot)
+            bot.tasks_dir = d
+            bot.tianshu_trigger_command = "开始处理"
+            bot.tianshu_headless_max_turns = 200
+            bot.usage_store = store
+            bot._tianshu_proc = None
+            bot._tianshu_run = None
+            bot._tianshu_respawn = False
+            bot._activity = lambda *a, **k: None
+            with mock.patch("xiaoli_app.tianshu_cli.find_rivet",
+                            return_value=fake_cmd):
+                ok, detail = bot._launch_tianshu_headless("T1")
+            self.assertTrue(ok, detail)
+            deadline = time.time() + 20
+            recs = []
+            while time.time() < deadline:
+                recs = store.load_records()
+                if recs:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(len(recs), 1)
+            r = recs[0]
+            self.assertEqual(r["kind"], "task")
+            self.assertEqual(r["model"], "deepseek-flash")
+            self.assertEqual(r["prompt_tokens"], 1200)
+            self.assertEqual(r["completion_tokens"], 80)
+            self.assertEqual(r["cache_hit"], 1152)
+            self.assertEqual(r["cache_miss"], 48)
+            self.assertEqual(r["reasoning"], 20)
+            self.assertEqual(r["total_tokens"], 1280)
 
 
 if __name__ == "__main__":

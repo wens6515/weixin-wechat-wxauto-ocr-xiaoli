@@ -288,8 +288,9 @@ AI_DEFAULTS = {
     # 联网搜索工具开关：关闭后 call_vision_api 不再声明 web_search/web_fetch
     # （模型看不到就不会调用）；已开启时的搜索行为不受影响。
     "web_search_enabled": True,
-    # 联网搜索来源（3.6.0）：local（默认，本地三源）/ auto（当前会话走
-    # DeepSeek 官方端点 + deepseek-flash 系模型时改用服务端联网工具）
+    # 联网搜索来源：local（默认，本地三源）/ auto（当前会话走 DeepSeek 官方
+    # 端点 + deepseek-flash 系模型时，工具执行端改调 DeepSeek 独立 Search /
+    # Fetch API；请求 tools 仍只声明本地函数工具，不影响前缀缓存）
     "web_search_backend": "local",
     # 智能静默（no_reply 工具）：开启后模型可对明显不需要接话的消息选择
     # 不回复（工具随开关声明/隐藏）。静默路径会点输入框清红圈 + 记
@@ -380,27 +381,35 @@ AI_DEFAULTS = {
 # 模型名录以各平台官方定价页现行在售为准（价目常变，换版时一并核对）：
 # - deepseek: deepseek-flash = V4.1 Flash（原生多模态，官方已无独立 vision
 #   模型——旧名 v4-flash-vision-exp 由同一模型提供服务）；pro 无视觉。
-# - kimi: K3.1-pro 为当前旗舰（原生视觉，1M 上下文）；K3 并行在售。
-# - doubao: Seed 2.1 家族（pro/turbo）为当前在售主推。
+# - zhipu: GLM-5.4 为当前旗舰（原生多模态，1M 上下文，与 GLM-5.3 同价）；
+#   GLM-5.3-Flash 轻量档并行在售。
+# - qwen: qwen4-max 为当前旗舰（多模态、1M 上下文）；qwen3.8-flash 为轻量档。
+# - kimi: K3.1-pro 为当前旗舰（原生视觉，1M 上下文）；K3.2 Flash 为首款
+#   Flash 模型（API 已开放，1M 上下文，缓存命中低至输入价 2%）。
+# - doubao: Seed 2.1 Pro / Lite 与 Seed 2.2 Turbo 为当前在售三档，模型 ID
+#   用官方带日期版本号。
+# - siliconflow: DeepSeek-V4.1-Flash 为当前主推（1214 版，多模态、1M 上下文）。
 PRESET_PROVIDERS = [
     {"id": "deepseek", "name": "DeepSeek 深度求索",
      "base_url": "https://api.deepseek.com/v1/chat/completions",
      "models": ["deepseek:deepseek-flash", "deepseek:deepseek-v4-pro"]},
     {"id": "zhipu", "name": "智谱 GLM",
      "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-     "models": ["zhipu:glm-5.3", "zhipu:glm-5.3-flash"]},
+     "models": ["zhipu:glm-5.4", "zhipu:glm-5.3-flash"]},
     {"id": "qwen", "name": "通义千问",
      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-     "models": ["qwen:qwen3.8-max", "qwen:qwen3.8-flash"]},
+     "models": ["qwen:qwen4-max", "qwen:qwen3.8-flash"]},
     {"id": "kimi", "name": "月之暗面 Kimi",
      "base_url": "https://api.moonshot.cn/v1/chat/completions",
-     "models": ["kimi:kimi-k3.1-pro", "kimi:kimi-k3"]},
+     "models": ["kimi:kimi-k3.1-pro", "kimi:kimi-k3.2-flash"]},
     {"id": "doubao", "name": "豆包（火山引擎）",
      "base_url": "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
-     "models": ["doubao:doubao-seed-2.1-pro", "doubao:doubao-seed-2.1-turbo"]},
+     "models": ["doubao:doubao-seed-2-1-pro-260915",
+                "doubao:doubao-seed-2-2-turbo-261215",
+                "doubao:doubao-seed-2-1-lite-260915"]},
     {"id": "siliconflow", "name": "硅基流动 SiliconFlow",
      "base_url": "https://api.siliconflow.cn/v1/chat/completions",
-     "models": ["siliconflow:deepseek-ai/deepseek-v4-flash-0731",
+     "models": ["siliconflow:deepseek-ai/DeepSeek-V4.1-Flash",
                 "siliconflow:deepseek-ai/deepseek-v4-pro"]},
 ]
 

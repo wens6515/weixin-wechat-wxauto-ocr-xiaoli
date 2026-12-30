@@ -250,6 +250,44 @@ def parse_stream_line(line):
     return ev if isinstance(ev, dict) else None
 
 
+def extract_usage(ev):
+    """天枢 stream-json 事件 → 归一化用量 dict（无 usage 返回 None）。
+
+    天枢 `--stream-json` 的 `turn_complete` / `result` 事件带整任务累计
+    usage，字段沿用 Anthropic 风格：input_tokens = cache_read_input_tokens
+    + cache_creation_input_tokens（实测两份任务逐笔吻合）。这里换算成小漓
+    usage.db 的口径：prompt_tokens / completion_tokens / cache_hit /
+    cache_miss / reasoning / total_tokens。
+    """
+    if not isinstance(ev, dict):
+        return None
+    if ev.get("type") not in ("turn_complete", "result"):
+        return None
+    u = ev.get("usage")
+    if not isinstance(u, dict):
+        return None
+
+    def _i(key):
+        try:
+            return max(0, int(u.get(key) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    prompt = _i("input_tokens")
+    completion = _i("output_tokens")
+    if prompt <= 0 and completion <= 0:
+        return None
+    hit = min(prompt, _i("cache_read_input_tokens"))
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "cache_hit": hit,
+        "cache_miss": max(0, prompt - hit),
+        "reasoning": _i("reasoning_tokens"),
+        "total_tokens": prompt + completion,
+    }
+
+
 class HeadlessRun:
     """一次无头执行的句柄：启动进程 + 读 stdout/stderr 线程 + 等待退出。"""
 
@@ -267,6 +305,8 @@ class HeadlessRun:
         self.proc = None
         self.started_ts = 0.0
         self.verdict = None
+        self.final_usage = None   # 最后一个带 usage 的事件（任务级累计，见 extract_usage）
+        self.model = ""           # system init 事件的模型 id（用量入库用）
         self._t_out = None
         self._t_err = None
 
@@ -301,6 +341,7 @@ class HeadlessRun:
                 ev = parse_stream_line(raw)
                 if not ev:
                     continue
+                self._note_event(ev)
                 self.store.append({
                     "kind": "event", "run": self.run_id,
                     "ts": round(time.time(), 3), "ev": ev,
@@ -313,6 +354,20 @@ class HeadlessRun:
                 self.proc.stdout.close()
             except Exception:
                 pass
+
+    def _note_event(self, ev):
+        """从事件流里摘任务级信息：模型名（system init）与累计 usage。
+
+        天枢每个 turn 的 turn_complete 带的是整任务累计值（不是增量），
+        直接保留最后一次即可；result 事件重复同一份最终值。
+        """
+        if ev.get("type") == "system" and ev.get("subtype") == "init":
+            m = str(ev.get("model") or "").strip()
+            if m:
+                self.model = m
+        u = extract_usage(ev)
+        if u:
+            self.final_usage = u
 
     @staticmethod
     def _log_event(ev):

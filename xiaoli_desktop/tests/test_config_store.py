@@ -437,7 +437,7 @@ class TestPrivacyPrompt(unittest.TestCase):
 
 
 class TestPresetProviders(unittest.TestCase):
-    """预设主流模型：5 家、结构完整、不含 key"""
+    """预设主流模型：6 家、结构完整、不含 key"""
 
     def test_preset_shape(self):
         provs = config_store.PRESET_PROVIDERS

@@ -733,18 +733,18 @@
         <div class="glass sec-card" id="sec-web" data-group="ability">
           <div class="card-title"><svg class="ic"><use href="#i-globe"/></svg>联网搜索</div>
           <div class="feat-row slim">
-            <div class="feat-text"><b>启用联网搜索</b><small>本地三源：搜狗 / 必应 / 百度并发 + 网页正文抓取，零配置无需 key；也可切「自动」让 DeepSeek 官方模型走服务端联网</small></div>
+            <div class="feat-text"><b>启用联网搜索</b><small>本地三源：搜狗 / 必应 / 百度并发 + 网页正文抓取，零配置无需 key；也可切「自动」让 DeepSeek 官方模型走 DeepSeek 搜索源</small></div>
             <label class="switch"><input type="checkbox" id="cbWebSearch"><span class="track"></span></label>
           </div>
           <div class="feat-row slim">
-            <div class="feat-text"><b>搜索来源</b><small>「仅本地三源」= 保持原来的本地多引擎搜索（默认）；「自动」= 当前会话走 DeepSeek 官方端点且模型为 deepseek-flash 系时改用官方服务端联网工具（deepseek_web_search / deepseek_read_url），其他模型与中转仍回落本地三源</small></div>
+            <div class="feat-text"><b>搜索来源</b><small>「仅本地三源」= 保持原来的本地多引擎搜索（默认）；「自动」= 当前会话走 DeepSeek 官方端点且模型为 deepseek-flash 系时，搜索/抓取改调 DeepSeek 官方独立 Search / Fetch 接口（按成功请求计费，约 ¥5/千次），其他模型与中转仍回落本地三源</small></div>
             <div class="seg" id="webSearchSrcSeg">
               <button data-v="local" class="active">仅本地三源</button>
               <button data-v="auto">自动（DeepSeek 联网）</button>
             </div>
           </div>
           <div class="feat-row slim" id="webSearchAutoHint" hidden>
-            <div class="feat-text"><b style="color:var(--warn,#e8b34b)">DeepSeek 自动联网提示</b><small>DeepSeek 模式下该请求的 temperature、top_p 会被服务端忽略（角色卡温度在这条链路失效）；服务端搜索工具调用本身不单独计费，但搜索结果会进入上下文按 token 计费。</small></div>
+            <div class="feat-text"><b style="color:var(--warn,#e8b34b)">DeepSeek 自动联网提示</b><small>DeepSeek 模式下联网搜索改调 DeepSeek 官方搜索 API（按成功请求计费，约 ¥5/千次）；请求里仍只声明普通函数工具，不影响前缀缓存。</small></div>
           </div>
           <div class="form-grid">
             <label class="form-item grow"><span>搜索代理（可选，仅影响本地搜索/抓取）</span><input id="edWebProxy" type="text" placeholder="http://127.0.0.1:7897"></label>

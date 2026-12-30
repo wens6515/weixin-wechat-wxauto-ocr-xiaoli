@@ -379,6 +379,110 @@ def format_search_results(query, results):
     return "\n".join(lines)
 
 
+# ---------- DeepSeek 独立搜索 / 抓取 API（搜索来源=自动 档执行端用） ----------
+# 官方工具 API（2026 起对所有 API 账号开放）：与 DeepSeek 官方联网工具同一套
+# 自研搜索引擎，但由客户端直接调用、结果自己喂回模型——请求的 tools 里不需要
+# 声明 deepseek_web_search / deepseek_read_url 服务端工具。为什么这么做：实测
+# 在 chat/completions 的 tools 里声明服务端联网工具会让跨轮前缀缓存失效（命中
+# 率大幅下降）；改走独立 API 后请求头保持普通函数工具，缓存不受
+# 影响。计费按成功请求计（$0.75/千次；失败/空结果/超时不收费）；鉴权同
+# DeepSeek 聊天接口（同一把 key）。
+DEEPSEEK_API_BASE = "https://api.deepseek.com"
+DS_TOOLS_TIMEOUT = 20
+DS_SNIPPET_MAX = 400       # 喂模型的摘要截断（优先用长摘要 summary）
+
+
+class DeepSeekSearchError(Exception):
+    """DeepSeek 搜索 API 请求失败（网络异常 / 非 200 / 响应异常）。"""
+
+
+class DeepSeekFetchError(Exception):
+    """DeepSeek 抓取 API 请求失败（网络异常 / 非 200 / 无正文）。"""
+
+
+def _ds_tools_post(path, body, api_key, timeout, err_cls):
+    """POST api.deepseek.com/v1/tools/* → 解析后的 JSON dict。"""
+    key = str(api_key or "").strip()
+    if not key:
+        raise err_cls("缺少 DeepSeek API Key")
+    url = DEEPSEEK_API_BASE + path
+    try:
+        resp = requests.post(url, headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }, json=body, timeout=timeout)
+    except requests.exceptions.RequestException as e:
+        raise err_cls(f"请求失败: {e}") from e
+    if resp.status_code != 200:
+        raise err_cls(f"HTTP {resp.status_code}: {(resp.text or '')[:200]}")
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise err_cls(f"响应解析失败: {e}") from e
+    if not isinstance(data, dict):
+        raise err_cls("响应异常")
+    return data
+
+
+def deepseek_search(query, api_key, count=MAX_RESULTS, ori_question=None,
+                    timeout=DS_TOOLS_TIMEOUT):
+    """DeepSeek 网页搜索（POST /v1/tools/search）→ [{title,url,snippet,source}]。
+
+    与本地三源 web_search 同形（source 标 "DeepSeek"），调用方直接交给
+    format_search_results 即可。空结果返回 []（不计费）。
+    """
+    q = str(query or "").strip()
+    if not q:
+        raise DeepSeekSearchError("搜索词为空")
+    try:
+        n = max(1, min(50, int(count)))
+    except (TypeError, ValueError):
+        n = MAX_RESULTS
+    body = {"query": q, "count": n}
+    if ori_question:
+        body["ori_question"] = str(ori_question)[:10000]
+    data = _ds_tools_post("/v1/tools/search", body, api_key, timeout,
+                          DeepSeekSearchError)
+    results = data.get("results") or []
+    out = []
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("title") or "").strip()
+        url = str(r.get("url") or "").strip()
+        if not url:
+            continue
+        snippet = str(r.get("summary") or r.get("snippet") or "").strip()
+        out.append({"title": title or url, "url": url,
+                    "snippet": snippet[:DS_SNIPPET_MAX],
+                    "source": "DeepSeek"})
+        if len(out) >= n:
+            break
+    return out
+
+
+def deepseek_fetch(url, api_key, max_chars=3000,
+                   timeout=DS_TOOLS_TIMEOUT):
+    """DeepSeek 网页抓取（POST /v1/tools/fetch）→ 标题 + Markdown 正文文本。
+
+    max_chars 默认与本地 web_fetch 的 FETCH_MAX_CHARS 同档（3000，该常量在
+    本文件后段定义，这里用字面量避免前向引用）。
+    """
+    u = str(url or "").strip()
+    if not re.match(r"^https?://", u, re.I):
+        raise DeepSeekFetchError(f"仅支持 http/https URL: {u[:80]!r}")
+    data = _ds_tools_post("/v1/tools/fetch", {"url": u}, api_key, timeout,
+                          DeepSeekFetchError)
+    title = str(data.get("title") or "").strip()
+    content = str(data.get("content") or "").strip()
+    if not content:
+        raise DeepSeekFetchError("未返回网页正文")
+    text = content
+    if title and title not in text[:200]:
+        text = f"标题：{title}\n{text}"
+    return text[:max_chars]
+
+
 # ---------- 网页正文抓取（web_fetch，与 web_search 成对） ----------
 # 搜索摘要只有站点介绍，实时数据（气温/雨情/比分等）在网页正文里——
 # 模型从搜索结果挑来源后用 web_fetch 抓正文自己读。
