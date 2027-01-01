@@ -389,6 +389,7 @@ class TestLightGroupSenderSplit(unittest.TestCase):
                         return_value=175), \
              mock.patch("wx_backend.visual_backend.capture_window",
                         return_value=frame), \
+             mock.patch.object(b, "_measure_boundary"), \
              mock.patch("wx_backend.visual_backend.ocr_image",
                         return_value=items):
             b.connect()

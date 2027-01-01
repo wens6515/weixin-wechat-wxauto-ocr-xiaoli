@@ -4,7 +4,7 @@
   <p><b>微信 AI 机器人 · 视觉版</b></p>
   <p><sub>不碰 UIA / CDP / 本地数据库，靠截图 + OCR 走微信 PC 4.x</sub></p>
   <p>
-    <img src="https://img.shields.io/badge/version-3.5.13-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
+    <img src="https://img.shields.io/badge/version-3.5.14-4FB3FF?style=flat-square&amp;labelColor=0B2540" alt="version">
     <img src="https://img.shields.io/badge/WeChat_PC-4.x-35C48D?style=flat-square&amp;labelColor=0B2540" alt="WeChat PC 4.x">
     <img src="https://img.shields.io/badge/Windows-10+-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=windows&amp;logoColor=white" alt="Windows 10+">
     <img src="https://img.shields.io/badge/Python-3.12-4FB3FF?style=flat-square&amp;labelColor=0B2540&amp;logo=python&amp;logoColor=white" alt="Python 3.12">
@@ -19,7 +19,7 @@
 <!-- 跨缩放适配自 v3.4.0 起落地；本提示随版本维护 -->
 
 > [!WARNING]
-> **v3.5.13 是「联网缓存修复 · 上下文布局重排 · 模型预设刷新」版本**：① DeepSeek 联网不再在请求 tools 里声明服务端工具 `deepseek_web_search` / `deepseek_read_url`（实测它会让跨轮前缀缓存失效、命中率大幅下降），改为 `web_search` / `web_fetch` 函数工具执行端调 DeepSeek 独立 Search/Fetch API（按成功请求计费约 ¥5/千次，失败/超时自动回落本地三源），`auto` 档不再掉缓存；② 上下文布局重排——触发器清单、表情包清单、全局记忆、关系层、固定纪律等低频变化块移到历史之前，重要/相关记忆、当前时间+状态等每轮变化区留在尾区；③ 天枢任务执行的 token 用量按天枢模型入账「用量」页；④ 模型预设与价目表刷新：智谱 GLM-5.4、通义 qwen4-max、Kimi K3.2 Flash、豆包 Seed 2.1 Pro/Lite + Seed 2.2 Turbo、硅基流动 DeepSeek-V4.1-Flash。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.12。
+> **v3.5.14 是「操作区域高亮 · 窗口与区域自检 · 模型下拉修复」版本**：① 新增**操作区域高亮**（默认开，仅微信前台时显示）——小漓在后台读取消息、输入发送、切会话、语音、清红圈时，用淡蓝光晕框出正在操作的微信区域，一眼核对程序认为的位置与大小对不对；切会话行框按截图里选中高亮色实测 bbox，与微信绿色选中行逐像素重合；设置页「自动化 → 操作区域高亮」可开关或切换「仅当微信在前台时显示」。② 新增**窗口与区域自检**（三处入口：设置页「显示标定区域」、首页「显示缩放 · 重新检查」、首启引导第 1 步「窗口与区域自检」）——自动把微信置前、把窗口尺寸钉回工作区右半屏、实时读当前缩放与分界后高亮 6 个标定框约 3 秒，引擎未初始化也能用。③ 首启引导第 1 步新增「操作区域高亮 / 仅当微信在前台时显示」两个开关（默认开）。④ 修复模型配置下拉框只显示当前模型的问题：改为列出当前供应商全部模型 +「自定义模型…」；首启引导「测试连接」结果统一补供应商标前缀并回填列表。⑤ 修复换分辨率/缩放后分界扫描结果与旧值相同时三区域未按新尺寸/档位重算的问题。遇到 bug 请到 [Issues](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/issues) 提交（附日志与复现步骤）；需要旧行为可回退 v3.5.13。
 
 > [!WARNING]
 > **自 v3.4.0 起，小漓适配各种 DPI 与显示缩放**——不再要求固定的分辨率与缩放比例（此前版本要求 2560×1600 + 175%）。v3.5.8 修复了运行期切换分辨率/缩放与在非 100% 缩放下启动后的坐标虚拟化问题，切换后无需重启即可自动重新适配。
@@ -65,9 +65,9 @@
 
 ## 下载安装（桌面版）
 
-**v3.5.13 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
+**v3.5.14 完整桌面版安装包**（Web 前端界面 + 7 套主题 + 壁纸库 + 表情包库 + 托盘常驻）：
 
-👉 [点击下载 `xiaoli-setup-v3.5.13.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.13/xiaoli-setup-v3.5.13.exe)
+👉 [点击下载 `xiaoli-setup-v3.5.14.exe`](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases/download/v3.5.14/xiaoli-setup-v3.5.14.exe)
 
 > 想下载旧版本？前往 [Releases 页面](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/releases) 查看 v2.1.0 / v2.0.0 / v1.x 等所有历史版本与更新记录。
 
@@ -80,7 +80,9 @@
 
 ## 功能一览
 
-- 🧭 **首启五步引导**：环境检查 → 模型 API Key → 微信名称/角色卡 → 微信文件接收目录（可选）→ 初始化并开始监听；任务工作目录不打扰新用户（任务桥默认关，开启后在「任务」页配置天枢模型与 CLI）。设置页可重跑引导，顶部常驻「使用文档」入口
+- 🧭 **首启五步引导**：环境检查 → 模型 API Key → 微信名称/角色卡 → 微信文件接收目录（可选）→ 初始化并开始监听；任务工作目录不打扰新用户（任务桥默认关，开启后在「任务」页配置天枢模型与 CLI）。设置页可重跑引导，顶部常驻「使用文档」入口；第 1 步提供「窗口与区域自检」按钮与「操作区域高亮 / 仅当微信在前台时显示」开关（默认开）
+- ✨ **操作区域高亮**（默认开）：小漓后台操作全不可见——读取消息、输入发送、切会话、语音、清红圈时，用淡蓝光晕圆角框出程序正在操作的微信区域（新消息块与标题带、整个输入面板与聚焦框、会话行与标题带……），一眼核对位置与大小对不对；点击穿透、不抢焦点、不进 Alt-Tab，PrintWindow 识别链路零污染；默认仅微信在前台时显示，设置页「自动化 → 操作区域高亮」可开关；切会话行框与微信绿色选中行逐像素重合（按选中高亮色实测 bbox）
+- 🎯 **窗口与区域自检**：设置页「显示标定区域」、首页环境卡「显示缩放 · 重新检查」、首启引导第 1 步「窗口与区域自检」三处入口统一动作——自动把微信置前、把窗口尺寸钉回工作区右半屏、实时读当前缩放与分界后高亮 6 个标定框（会话区 / 标题带 / 消息区 / 分界列 / 输入面板 / 聚焦框）约 3 秒；不依赖引擎已初始化，框歪了说明缩放过高或标定失准
 - 🎙️ **语音发送（音源接口化）**：小漓会发微信语音条——不内置语音模型，接你自己部署的 TTS 服务（如 GPT-SoVITS api_v2）；音色档案配参考音频，「通用」必填、其余行是情绪参考（AI 按语境挑）；语音模式三态（关闭 / 模型自主 / 始终语音）；发送走 VB-CABLE 虚拟声卡 + SendInput 触发微信录音 + 胶囊像素检测，环回质检不过、设备切换未确认、合成失败一律回退文本，回复永不丢
 - 💬 **微信自动回复**：监听微信消息，用 LLM（默认 DeepSeek）生成回复；私聊/群聊语境区分，群聊仅响应 `@小漓`；可开启**智能静默**——AI 自己决定要不要回某条消息（对方话没说完、自言自语时保持沉默等下一条；静默后后台点最新消息头像下方清红圈，旧消息不会在下次新消息时重发）
 - 🔧 **工具化回复（默认兼容，可切严格）**：严格模式下模型发出的每条消息都必须经工具调用——文字走 `send_message`、语音走 `send_voice`、表情/图片/文件走对应发送工具，直接输出的文字只当草稿丢弃（只输出文字时会纠正重试一次，可关）；兼容模式保持旧行为（文本即发送），对弱工具模型更稳。群聊全接收（`auto` / 无 @ 的 `hybrid`）始终只认发送工具
@@ -202,6 +204,7 @@ xiaoli_desktop/
 ├── webui/                   # Web 前端（index.html / style.css / app.js / api.js，无构建步骤）
 ├── xiaoli_app/
 │   ├── webbridge.py         # 前端桥接层（pywebview js_api 方法面 + 后端推送循环）
+│   ├── overlay.py           # 操作区域高亮叠加层（分层穿透窗 + 淡蓝光晕，默认开）
 │   ├── config_store.py      # 配置加载/迁移 + 模型清单 + 人设默认（后端共用）
 │   ├── card_store.py        # 角色卡存储（cards/*.json CRUD/校验/导入导出）
 │   ├── memory_store.py      # 对话记忆（近期窗口/重要记忆/关键词索引 + 深层 jsonl 存档）
@@ -260,6 +263,8 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 | `tianshu_poll_interval` | 5 | 任务结果轮询间隔（秒） |
 | `send_mode` | `background` | 消息发送方式：`background` 后台发送（文字后台输入；图片/表情包/文件剪贴板定向粘贴，不置前微信、发送后恢复剪贴板）/ `clipboard` 旧方案（发送前置前微信 + 剪贴板粘贴） |
 | `wechat_minimize_yield` | true | 微信最小化时让权暂停（不自动拉回窗口，恢复后自动继续）；false = 旧行为自动恢复窗口 |
+| `overlay_enabled` | true | 操作区域高亮总开关（读取/输入/切会话/语音/清红圈时用淡蓝光晕框出正在操作的微信区域；关闭后运行时不显示，手动自检仍可预览） |
+| `overlay_foreground_only` | true | 高亮仅在微信位于前台时显示；关闭 = 始终置顶显示（会浮在其他窗口上方） |
 | `file_send_method` | `clipboard` | 兼容旧配置键（实际发送方式由 `send_mode` 决定） |
 | `max_history` | 1000 | 单聊天保留的最大历史条数 |
 | `max_context_tokens` | 100000 | 单次请求上下文预算（估算 token，超限从最旧历史裁剪；模型页可改，大上下文模型可调高） |
@@ -300,6 +305,7 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 - **视觉通道唯一**：微信 4.1.12+ 关闭了 UIA/CDP/窗口消息/本地数据读取等全部高效通道（验证过程见 `docs/微信通道验证结论.md`），PrintWindow 截图 + OCR 是唯一可用通道
 - **OCR 引擎**：RapidOCR（PP-OCRv5 mobile + onnxruntime，限 2 线程防 CPU 打满），识别链路 1x 原生——升级前完整事件路径约 1.5s，现在约 0.9s；模型资产 3 个 onnx（约 21MB）随安装包分发
 - **窗口稳定性**：三区域、头像窄带与气泡/媒体判据按 175% 标定值做跨档位换算（**长度 ×k、面积 ×k²，k = 当前缩放 / 175**，见顶部警告）；所有几何查询、截图、命中测试与坐标换算统一在 per-monitor v2 线程 DPI 上下文里执行（真实物理像素，不受进程旧 DPI 虚拟化影响），运行期改缩放/分辨率自动跟随；会话分界列在窗口尺寸或缩放档位变化时用「列表↔聊天空谷」扫描实测（窄窗口下微信会压缩会话列）；半屏窗口逻辑宽不足 540px（微信折叠窄栏布局）时告警并暂停视觉读取，调低缩放自动恢复；窗口**大小**由程序强制为工作区右半屏（初始化 + 监听每轮复查，被改动即调回）；**位置**自由摆放，仅当（部分）移出屏幕时被拉回可见范围（出屏区域的点击必然落空）；微信被最小化时视觉通道是盲的：默认让权暂停（首页提示，恢复窗口后自动继续；可在设置切回自动恢复窗口）
+- **操作区域高亮**：独立 daemon 线程 + 纯 Win32 分层窗口（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，`UpdateLayeredWindow` 逐像素预乘 alpha）——点击穿透、不抢焦点、不进 Alt-Tab；PrintWindow 截图不含叠加层，OCR/红圈判据零污染；淡蓝 `#4FB3FF` 圆角描边 + 外发光 + 极淡填充，淡入 0.10s / 淡出 0.18s；线宽/光晕/圆角随 `k` 缩放，Win32 调用包进 per-monitor v2 线程上下文；异常静默不影响主流程；切会话行框按选中高亮色实测 bbox，实测失败回退按来源分锚点几何
 - **群聊判定**：以标题区 OCR（括号人数）为权威信号，群名不含"群/集团"且无人数时可能漏判
 - **引用消息**：判据 = 气泡面板 + 面板下方左缘竖线的引用区（深/浅双主题真机标定），内容物（缩略图/文件图标）专用检测 24px 起判（通用媒体 40px 闸会漏窄缩略图）；文字引用带 `[引用 …]` 标注入模，引用图片点击缩略图开查看器捕获原图随调，引用文件按显示名定位走文件流程（定位不到自然落回文字，如引用的是小漓自己发的文件）
 - **浅色 / 深色双主题**：像素判据按主题分两套——深色气泡比背景亮（背景 30 / 气泡 47）、浅色气泡比背景暗（背景 250 / 气泡 238），浅色下气泡与背景只差约 12 色阶、图片里的浅灰页底与气泡只差 4，因此浅色一侧用「比背景暗的近背景窄带 ∩ 形状闸 ∩ 实心度闸」把气泡、文件卡片与图片分开（深色一侧仍按气泡色 ± 容差）。程序启动自动识别主题（会话列表区 ∪ 消息区亮度）、运行中随帧跟随，微信里切主题无需重启；识别不出来时按深色判据工作。未读红圈（品牌红）与选中行高亮（深浅两套都是绿）与主题无关，两套外观下同一判据
@@ -316,6 +322,7 @@ assets/                      # README 展示图（mascot / showcase-voice / show
 
 ## 更新记录
 
+- [v3.5.14 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.14.md)（操作区域高亮 / 窗口与区域自检 / 模型下拉修复）
 - [v3.5.13 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.13.md)（联网缓存修复 / 上下文布局重排 / 模型预设刷新）
 - [v3.5.12 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.12.md)（选中高亮采样修复 / 切换复验不再误报未转移）
 - [v3.5.11 完整更新记录](https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli/blob/main/docs/更新记录%20-%20v3.5.11.md)（重复消息不再漏读 / 读图剪贴板复原）

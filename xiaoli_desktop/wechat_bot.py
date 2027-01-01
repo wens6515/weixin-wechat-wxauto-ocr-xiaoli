@@ -540,6 +540,11 @@ class WeChatBot(MediaCaptureMixin):
         # 置前微信 + 剪贴板粘贴）
         _sm = str(cfg.get("send_mode", "background") or "background").strip().lower()
         self.send_mode = _sm if _sm in ("background", "clipboard") else "background"
+        # 操作区域高亮（纯视觉提示，默认开）：程序操作时用淡蓝光晕框出它正在
+        # 处理的区域；overlay_foreground_only = 仅当微信在前台时显示。
+        self.overlay_enabled = bool(cfg.get("overlay_enabled", True))
+        self.overlay_foreground_only = bool(
+            cfg.get("overlay_foreground_only", True))
         # 图片/文件发送（默认关）：开启时注入 send_image/send_file 工具。
         # 画图走用户自配的 OpenAI images 兼容端点（画图接口化，对齐语音的
         # 音源接口化——端点/模型为空 = 能力不齐，执行时回执告知）。
@@ -1319,6 +1324,12 @@ class WeChatBot(MediaCaptureMixin):
                         getattr(self, "wechat_minimize_yield", True))
                 if hasattr(self.wx, "send_mode"):
                     self.wx.send_mode = getattr(self, "send_mode", "background")
+                if hasattr(self.wx, "overlay_enabled"):
+                    self.wx.overlay_enabled = bool(
+                        getattr(self, "overlay_enabled", True))
+                if hasattr(self.wx, "overlay_foreground_only"):
+                    self.wx.overlay_foreground_only = bool(
+                        getattr(self, "overlay_foreground_only", True))
                 _ast = getattr(self, "_activity_store", None)
                 if _ast is not None:
                     try:

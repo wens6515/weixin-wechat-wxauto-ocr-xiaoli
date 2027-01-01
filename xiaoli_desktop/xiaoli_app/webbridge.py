@@ -185,6 +185,7 @@ _ALLOWED_KEYS = {
     "voice_profiles", "active_voice_profile_id",
     "chat_feature_overrides", "first_prompt_path", "bot_nickname",
     "start_paused", "wechat_minimize_yield", "send_mode",
+    "overlay_enabled", "overlay_foreground_only",
     "no_reply_enabled", "global_memory_enabled", "shared_pool_enabled",
     "persona_state_enabled", "tool_reply_mode", "tool_reply_retry",
     "media_wait_mode", "media_wait_seconds", "media_wait_quiet_seconds",
@@ -231,6 +232,7 @@ _BOT_HOT_KEYS = {
     "relationship_enabled",
     "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
     "wechat_minimize_yield", "send_mode",
+    "overlay_enabled", "overlay_foreground_only",
     "ext_tools_enabled",
     "proactive_enabled", "proactive_interval_min", "proactive_interval_max",
     "proactive_idle_minutes", "proactive_cooldown_minutes",
@@ -841,6 +843,8 @@ class BridgeApi:
             "start_paused": cfg.get("start_paused", True),
             "wechat_minimize_yield": cfg.get("wechat_minimize_yield", True),
             "send_mode": ("clipboard" if str(cfg.get("send_mode", "background") or "").strip().lower() == "clipboard" else "background"),
+            "overlay_enabled": bool(cfg.get("overlay_enabled", True)),
+            "overlay_foreground_only": bool(cfg.get("overlay_foreground_only", True)),
             "web_search_enabled": cfg.get("web_search_enabled", True),
             "web_search_backend": cfg.get("web_search_backend", "local"),
             "task_enabled": cfg.get("task_enabled", False),
@@ -966,6 +970,15 @@ class BridgeApi:
                 wx = getattr(bot, "wx", None)
                 if wx is not None:
                     wx.send_mode = getattr(bot, "send_mode", "background")
+            if {"overlay_enabled", "overlay_foreground_only"} & set(applied):
+                wx = getattr(bot, "wx", None)
+                if wx is not None:
+                    if "overlay_enabled" in applied:
+                        wx.overlay_enabled = bool(
+                            cfg.get("overlay_enabled", True))
+                    if "overlay_foreground_only" in applied:
+                        wx.overlay_foreground_only = bool(
+                            cfg.get("overlay_foreground_only", True))
         # 远程面板三键有任一变更 → 按新配置启停/重启服务（token 不经 patch）
         if {"remote_enabled", "remote_lan", "remote_port"} & set(applied):
             self.sync_remote_server()
@@ -1780,6 +1793,19 @@ class BridgeApi:
     @_safe
     def clear_usage(self) -> dict:
         return {"ok": bool(UsageStore().clear())}
+
+    # ---------- 操作区域高亮标定自检 ----------
+
+    @_safe
+    def overlay_calibrate(self) -> dict:
+        """区域自检（设置页标定按钮 / 首页缩放重新检查 / 首启引导共用）：
+        微信置前 + 窗口钉回工作区右半屏尺寸 + 高亮标定 6 框约 3 秒。
+
+        不依赖引擎已初始化：独立找窗、定位、测缩放与分界（引擎运行中也可
+        调用，与运行期同一套窗口规则）。
+        """
+        from wx_backend.visual_backend import show_selfcheck_calibration
+        return show_selfcheck_calibration()
 
     # ---------- 语音自检 ----------
 
@@ -2688,6 +2714,11 @@ class BridgeApi:
             "docs_url": DOCS_URL,
             "wechat": wechat,
             "scale": report.get("scale"),
+            "overlay": {
+                "enabled": bool(cfg.get("overlay_enabled", True)),
+                "foreground_only": bool(
+                    cfg.get("overlay_foreground_only", True)),
+            },
             "api": api,
             "card": {"ok": card is not None,
                      "id": str((card or {}).get("id") or ""),

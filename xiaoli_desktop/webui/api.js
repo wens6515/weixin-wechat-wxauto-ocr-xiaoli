@@ -128,6 +128,7 @@ const MOCK = (() => {
             memory_compress_model: "", file_storage_path: "C:\\演示\\Documents\\xwechat_files",
             tasks_dir: "D:\\演示\\wxauto", tianshu_workdir: "D:\\演示",
             web_proxy: "", first_prompt_path: "", bot_nickname: "小漓", start_paused: true,
+            overlay_enabled: true, overlay_foreground_only: true,
             web_search_backend: "local",
             web_search_enabled: true, task_enabled: false, state_watch_enabled: false,
             model_trigger_manage: "off", sticker_mode: "off",
@@ -340,6 +341,7 @@ const MOCK = (() => {
       return { ok: true, started: true };
     },
     clear_usage: () => ({ ok: true }),
+    overlay_calibrate: () => ({ ok: true, count: 6, scale: 175, window: [1280, 1600] }),
     check_env: () => ({ ok: true, report: JSON.parse(JSON.stringify(state.envReport)) }),
     check_update: () => ({ ok: true, current: "演示", latest: "演示", newer: false, url: "" }),
     install_tianshu: () => ({ ok: true, started: true }),
@@ -355,6 +357,7 @@ const MOCK = (() => {
       wechat: { ok: true, detail: "（演示）检测到微信窗口「微信」", minimized: false,
                 window_found: true },
       scale: { ok: true, detail: "175% ✓" },
+      overlay: { enabled: true, foreground_only: true },
       api: { ok: true, detail: "DeepSeek（演示） · deepseek:deepseek-chat" },
       card: { ok: true, id: "xiaoli", name: "小漓（演示卡）", nickname: "小漓" },
       files_dir: { ok: true, detail: "C:\\演示\\xwechat_files" },

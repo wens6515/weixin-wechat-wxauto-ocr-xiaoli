@@ -59,6 +59,23 @@ class TestOnboardingStatus(unittest.TestCase):
         self.assertTrue(st["files_dir"]["ok"])
         self.assertFalse(st["onboarding_done"])
         self.assertTrue(st["card"]["ok"])
+        # 首启引导回显高亮开关：默认开
+        self.assertEqual(st["overlay"],
+                         {"enabled": True, "foreground_only": True})
+
+    def test_status_reflects_overlay_switches_off(self):
+        """首启引导关掉高亮开关后，重新读状态回显关闭值。"""
+        report = {"wechat": {"ok": True, "detail": "检测到微信窗口"},
+                  "scale": {"ok": True, "detail": "175% ✓"}}
+        self.b.ctx.cfg["overlay_enabled"] = False
+        self.b.ctx.cfg["overlay_foreground_only"] = False
+        with mock.patch("xiaoli_app.webbridge.setup.check_environment",
+                        return_value=report), \
+                mock.patch("wx_backend.visual_win32.find_wechat_window",
+                           return_value=None):
+            st = self.b.onboarding_status()
+        self.assertEqual(st["overlay"],
+                         {"enabled": False, "foreground_only": False})
 
     def test_missing_key_marks_model_not_ready(self):
         self.b.ctx.cfg["providers"][0]["api_key"] = ""

@@ -303,6 +303,11 @@ class TestVisualBackend(unittest.TestCase):
                        return_value=175)
         p.start()
         self.addCleanup(p.stop)
+        # 合成截图用例自设区域到全窗、截图尺寸（200x200 等）与真实窗口无关：
+        # 不跑真实分界扫描与区域重算（分界/跨档位区域由专项用例覆盖）
+        p2 = mock.patch.object(VisualBackend, "_measure_boundary")
+        p2.start()
+        self.addCleanup(p2.stop)
 
     def tearDown(self):
         for n in list(available_backends()):
@@ -1958,6 +1963,10 @@ class TestGetMessagesInMedia(unittest.TestCase):
     def _backend(self):
         b = VisualBackend()
         b._message_region = (0.0, 0.0, 1.0, 1.0)
+        # 假窗口截图与自设区域解耦：不跑真实分界扫描/区域重算
+        p = mock.patch.object(b, "_measure_boundary")
+        p.start()
+        self.addCleanup(p.stop)
         return _connect_stubbed(b)
 
     @mock.patch("wx_backend.visual_backend.VisualBackend._switch_chat",
@@ -2063,6 +2072,10 @@ class TestAnalyzeWindowAvatarBucket(unittest.TestCase):
     def _backend(self):
         b = VisualBackend()
         b._message_region = (0.0, 0.0, 1.0, 1.0)
+        # 假窗口截图与自设区域解耦：不跑真实分界扫描/区域重算
+        p = mock.patch.object(b, "_measure_boundary")
+        p.start()
+        self.addCleanup(p.stop)
         return _connect_stubbed(b)
 
     @mock.patch("wx_backend.visual_backend.VisualBackend._switch_chat",

@@ -677,8 +677,27 @@ async function withBusy(btn, fn) {
     btn.classList.remove("busy");
   }
 }
+function overlayCalibToast(r, prefix) {
+  const bits = [];
+  if (r && r.scale) bits.push(`显示缩放 ${r.scale}%`);
+  if (r && Array.isArray(r.window) && r.window.length === 2) {
+    bits.push(`窗口 ${r.window[0]}×${r.window[1]}`);
+  }
+  return prefix + (bits.length ? " · " + bits.join(" · ") : "");
+}
+/* 首页「显示缩放」重新检查：刷卡片 + 区域自检（微信置前、钉回要求窗口尺寸、高亮约 3 秒） */
+async function recheckScaleEnv() {
+  await checkEnv();
+  const r = await API.overlay_calibrate();
+  if (!r || !r.ok) {
+    toast((r && r.error) || "区域自检未能执行", "err");
+    return;
+  }
+  toast(overlayCalibToast(r, "已把微信置前并显示标定区域（约 3 秒）"), "ok");
+}
 $$("button[data-env]").forEach((b) =>
-  b.addEventListener("click", () => withBusy(b, checkEnv)));
+  b.addEventListener("click", () => withBusy(b, b.dataset.env === "scale"
+    ? recheckScaleEnv : checkEnv)));
 $("#btnInstallTianshu").addEventListener("click", async () => {
   const ok = await confirmModal("安装天枢 CLI",
     "将运行 npm install -g tianshu-tui 安装天枢 CLI（需已安装 Node.js），"
@@ -1429,7 +1448,8 @@ $("#presetChips").addEventListener("click", (e) => {
 });
 async function saveProviders() {
   const provs = collectProv();
-  const cp = $("#cmbProv").value, cm = $("#cmbModel").value.trim();
+  const cp = $("#cmbProv").value;
+  const cm = readModelPicker($("#cmbModel"), $("#cmbModelCustom"));
   const r = await API.save_providers(provs, cp || null, cm || null);
   if (!r.ok) { toast(r.error || "保存失败", "err"); return; }
   S.providers = r.providers || provs;
@@ -1462,19 +1482,64 @@ $("#btnProvTest").addEventListener("click", async () => {
     p.models = r.models.map((m) => m.startsWith(pref) ? m : pref + m);
     S.providers = provs;
     renderProvTable();
-    fillProvSelect($("#cmbProv").value, $("#cmbModel").value);
+    fillProvSelect($("#cmbProv").value,
+      readModelPicker($("#cmbModel"), $("#cmbModelCustom")));
   } else {
     el.textContent = "✗ " + r.error;
     el.className = "test-result bad";
   }
 });
+/* 模型下拉：原生 datalist 在输入框已有值时会按当前值过滤候选（换供应商只看到
+   当前模型、其余模型被隐藏）——改真实 select：列出该供应商全部模型 + 「自定义
+   模型…」输入框。压缩模型的 datalist 仍由 fillModelDatalist 维护。 */
+const MODEL_CUSTOM = "__custom__";
+function fillModelPicker(sel, custom, models, current) {
+  if (!sel) return;
+  const list = (models || []).slice();
+  const cur = (current || "").trim();
+  if (cur && !list.includes(cur)) list.unshift(cur);
+  sel.innerHTML = list.map((m) =>
+    `<option value="${esc(m)}">${esc(m)}</option>`).join("")
+    + `<option value="${MODEL_CUSTOM}">自定义模型…</option>`;
+  sel.value = (cur && list.includes(cur)) ? cur : (list[0] || MODEL_CUSTOM);
+  const isCustom = sel.value === MODEL_CUSTOM;
+  if (custom) {
+    custom.hidden = !isCustom;
+    if (!isCustom) custom.value = "";
+  }
+}
+function readModelPicker(sel, custom) {
+  if (!sel) return "";
+  if (sel.value === MODEL_CUSTOM) return ((custom && custom.value) || "").trim();
+  return (sel.value || "").trim();
+}
+function bindModelCustomToggle(sel, custom) {
+  if (!sel || !custom) return;
+  sel.addEventListener("change", () => {
+    const isCustom = sel.value === MODEL_CUSTOM;
+    custom.hidden = !isCustom;
+    if (isCustom) custom.focus();
+    else custom.value = "";
+  });
+}
+bindModelCustomToggle($("#cmbModel"), $("#cmbModelCustom"));
+bindModelCustomToggle($("#onbModel"), $("#onbModelCustom"));
 function fillProvSelect(sel, model) {
   const cb = $("#cmbProv");
   cb.innerHTML = S.providers.map((p) =>
     `<option value="${esc(p.id)}">${esc(p.name || p.id)}</option>`).join("");
   if (sel) cb.value = sel;
   fillModelDatalist();
-  if (model) $("#cmbModel").value = model;
+  fillModelSelect(model);
+}
+function fillModelSelect(model) {
+  // model === undefined 保留当前选择；否则按传入值（空串 = 回到该供应商第一个模型）
+  const pid = $("#cmbProv").value;
+  const p = S.providers.find((x) => x.id === pid);
+  const cur = model === undefined
+    ? readModelPicker($("#cmbModel"), $("#cmbModelCustom"))
+    : (model || "");
+  fillModelPicker($("#cmbModel"), $("#cmbModelCustom"), p?.models || [], cur);
 }
 function fillModelDatalist() {
   const pid = $("#cmbProv").value;
@@ -1482,7 +1547,10 @@ function fillModelDatalist() {
   $("#modelList").innerHTML = (p?.models || [])
     .map((m) => `<option value="${esc(m)}">`).join("");
 }
-$("#cmbProv").addEventListener("change", fillModelDatalist);
+$("#cmbProv").addEventListener("change", () => {
+  fillModelDatalist();
+  fillModelSelect("");
+});
 
 /* ============================================================
    用量页
@@ -2410,6 +2478,8 @@ function refreshSettings() {
   const cm = $("#cbMinYield"); if (cm) cm.checked = m.wechat_minimize_yield !== false;
   $$("#sendModeSeg button").forEach((b) =>
     b.classList.toggle("active", b.dataset.v === (m.send_mode || "background")));
+  const ovCb = $("#cbOverlay"); if (ovCb) ovCb.checked = m.overlay_enabled !== false;
+  const ovFg = $("#cbOverlayFg"); if (ovFg) ovFg.checked = m.overlay_foreground_only !== false;
   $("#spQuietStart").value = m.quiet_hours_start || "00:00";
   $("#spQuietEnd").value = m.quiet_hours_end || "07:00";
   $("#cbExtTools").checked = !!m.ext_tools_enabled;
@@ -2688,6 +2758,23 @@ $("#cbMinYield").addEventListener("change", async (e) => {
     : "已关闭：微信最小化时自动恢复窗口（旧行为）") : "保存失败",
     r.ok ? "ok" : "err");
 });
+/* ---- 操作区域高亮 ---- */
+$("#cbOverlay").addEventListener("change", async (e) => {
+  const r = await API.save_config({ overlay_enabled: e.target.checked });
+  toast(r.ok ? (e.target.checked ? "操作区域高亮已开启" : "操作区域高亮已关闭")
+    : "保存失败", r.ok ? "ok" : "err");
+});
+$("#cbOverlayFg").addEventListener("change", async (e) => {
+  const r = await API.save_config({ overlay_foreground_only: e.target.checked });
+  toast(r.ok ? (e.target.checked ? "高亮仅在微信前台时显示"
+    : "高亮将始终置顶显示") : "保存失败", r.ok ? "ok" : "err");
+});
+$("#btnOverlayCalib").addEventListener("click", (e) =>
+  withBusy(e.currentTarget, async () => {
+    const r = await API.overlay_calibrate();
+    if (!r || !r.ok) { toast((r && r.error) || "无法显示标定区域", "err"); return; }
+    toast(overlayCalibToast(r, "已把微信置前并显示标定区域（约 3 秒）"), "ok");
+  }));
 /* ---- 消息发送方式（后台发送 / 剪贴板粘贴） ---- */
 $("#sendModeSeg").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-v]");
@@ -3552,12 +3639,10 @@ function fillOnbProvider() {
   $("#onbKey").value = "";
   $("#onbKey").placeholder = p.api_key ? "已保存，留空保持不变" : "sk-...";
   const models = p.models || [];
-  $("#onbModelList").innerHTML = models.map(
-    (m) => `<option value="${esc(m)}"></option>`).join("");
   const card = (ONB.cards || []).find((c) => c.id === S.activeCardId);
-  $("#onbModel").value =
-    (card && card.chat_provider === p.id && card.chat_model) ||
-    models[0] || "";
+  const cur = (card && card.chat_provider === p.id && card.chat_model)
+    || models[0] || "";
+  fillModelPicker($("#onbModel"), $("#onbModelCustom"), models, cur);
 }
 
 function mergeOnbProviders(existing) {
@@ -3618,6 +3703,9 @@ async function showOnboarding() {
   $("#onbCard").value = (cr && cr.active_id) || S.activeCardId || "";
   $("#onbFiles").textContent = (ONB.defaults.file_storage_path || "（未配置，可稍后设置）");
   $("#onbTestResult").textContent = "";
+  const ov = st.overlay || {};
+  const onbOv = $("#onbOverlay"); if (onbOv) onbOv.checked = ov.enabled !== false;
+  const onbOvFg = $("#onbOverlayFg"); if (onbOvFg) onbOvFg.checked = ov.foreground_only !== false;
   renderOnbEnv(st);
   onbStep(1);
   openModal("modalOnboarding");
@@ -3643,7 +3731,12 @@ async function saveOnbModel() {
   if (!p) { toast("没有可用的模型服务商", "err"); return false; }
   const base = $("#onbBase").value.trim();
   const key = $("#onbKey").value.trim();
-  const model = $("#onbModel").value.trim() || (p.models || [])[0] || "";
+  const picked = readModelPicker($("#onbModel"), $("#onbModelCustom"));
+  if ($("#onbModel").value === MODEL_CUSTOM && !picked) {
+    toast("请填写自定义模型 ID", "err");
+    return false;
+  }
+  const model = picked || (p.models || [])[0] || "";
   if (!base) { toast("请填写 Base URL", "err"); return false; }
   if (!key && !p.api_key) {
     toast("还没有填 API Key——可以先继续，稍后到「模型」页补；小漓暂时无法回复", "warn");
@@ -3773,6 +3866,39 @@ $("#onbEnvRetry").addEventListener("click", async () => {
   await refreshOnbStatus();
   renderOnbEnv(ONB.status);
 });
+$("#onbEnvCalib").addEventListener("click", (e) =>
+  withBusy(e.currentTarget, async () => {
+    const r = await API.overlay_calibrate();
+    if (!r || !r.ok) { toast((r && r.error) || "区域自检未能执行", "err"); return; }
+    await refreshOnbStatus();
+    renderOnbEnv(ONB.status);
+    toast(overlayCalibToast(r, "已把微信置前并显示标定区域（约 3 秒）"), "ok");
+  }));
+$("#onbOverlay").addEventListener("change", async (e) => {
+  const v = e.target.checked;
+  const r = await API.save_config({ overlay_enabled: v });
+  if (!r || !r.ok) {
+    e.target.checked = !v;
+    toast((r && r.error) || "保存失败", "err");
+    return;
+  }
+  if (S.misc) S.misc.overlay_enabled = v;
+  const cb = $("#cbOverlay"); if (cb) cb.checked = v;
+  toast(v ? "操作区域高亮已开启（默认）"
+    : "操作区域高亮已关闭——运行时不显示高亮，自检仍可预览", "ok");
+});
+$("#onbOverlayFg").addEventListener("change", async (e) => {
+  const v = e.target.checked;
+  const r = await API.save_config({ overlay_foreground_only: v });
+  if (!r || !r.ok) {
+    e.target.checked = !v;
+    toast((r && r.error) || "保存失败", "err");
+    return;
+  }
+  if (S.misc) S.misc.overlay_foreground_only = v;
+  const cb = $("#cbOverlayFg"); if (cb) cb.checked = v;
+  toast(v ? "高亮仅在微信前台时显示" : "高亮将始终置顶显示", "ok");
+});
 $("#onbPickFiles").addEventListener("click", async () => {
   const p = await pickDir("#onbFiles");
   if (p) toast("微信接收目录已选择，点「下一步」保存", "ok");
@@ -3789,10 +3915,15 @@ $("#onbTest").addEventListener("click", async () => {
     el.className = "test-result bad";
     return;
   }
-  const models = r.models || [];
-  $("#onbModelList").innerHTML = models.map(
-    (m) => `<option value="${esc(m)}"></option>`).join("");
-  if (!$("#onbModel").value.trim() && models.length) $("#onbModel").value = models[0];
+  const pref = (p.id || "") + ":";
+  const models = (r.models || []).map((m) =>
+    (m.startsWith(pref) ? m : pref + m));
+  if (models.length) {
+    p.models = models;
+    const cur = readModelPicker($("#onbModel"), $("#onbModelCustom"));
+    fillModelPicker($("#onbModel"), $("#onbModelCustom"), models,
+      cur || models[0]);
+  }
   el.textContent = `连接成功（${r.total || models.length} 个模型）`;
   el.className = "test-result ok";
 });

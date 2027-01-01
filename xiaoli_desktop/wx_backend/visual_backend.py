@@ -36,6 +36,7 @@ import sys
 import time
 from typing import Any, Iterator
 
+import numpy as np
 from PIL import Image
 
 from . import BackendConfigError, BackendUnavailableError, win_input
@@ -57,7 +58,8 @@ from .visual_vision import (
 )
 from .visual_badge import (
     _BADGE_ANCHOR_MAX_DIST, _BADGE_CLICK_OFFSET_X, _BADGE_ROW_TOL,
-    _color_close, _detect_red_clusters, _pick_block_near_badge,
+    _ROW_COLOR_TOL, _color_close, _detect_red_clusters,
+    _pick_block_near_badge,
 )
 from .visual_regions import (
     _MESSAGE_REGION_RATIO, _SESSION_REGION_RATIO, _TITLE_REGION_RATIO,
@@ -107,6 +109,20 @@ _MIN_STANDARD_LOGICAL_W = 540
 # 输入面板中心距**窗口底**的固定像素（真机标定，1300x1610：面板占 h-267~h-39，
 # 中心 h-149）。窗口高度受工作区限制而变矮时同样成立——面板贴窗口底。
 _INPUT_BOX_CENTER_FROM_BOTTOM = 149
+# 输入面板上下沿距窗口底（175% 标定，与上一条同源：面板占 窗口底-267 ~
+# 窗口底-39，中心 窗口底-149）。操作区域高亮画「整个输入面板」用。
+_INPUT_PANEL_TOP_FROM_BOTTOM = 267
+_INPUT_PANEL_BOTTOM_FROM_BOTTOM = 39
+# 会话行相对标题行中心（点击 y）的上下沿（175% 标定：名字块中心 = 行顶+40、
+# 行底 = 行顶+113 → 相对点击 y 为 -40 ~ +73）。操作区域高亮画会话行用。
+_SESSION_ROW_TOP_FROM_CLICK = 40
+_SESSION_ROW_BOTTOM_FROM_CLICK = 73
+# 红圈锚点相对行顶的偏移与统一行高（175% 标定）：红圈在头像右上角，
+# 中心 ≈ 行顶+22（OCR 名字行中心 ≈ 行顶+40）——两种点击来源锚点不同，
+# 高亮过渡帧/回退几何按来源选锚；首选仍是 _selected_row_bbox 按选中高亮
+# 色实测绿条 bbox（与微信自己的选中行逐像素重合，不依赖这两组常数）。
+_SESSION_ROW_TOP_FROM_BADGE = 22
+_SESSION_ROW_HEIGHT = 113
 
 # 三区域一律用模块内置常量（visual_regions 的真机标定值）。
 # 用户自定义画面标定（wx_ocr_region.json）已撤回：那套几何判据（头像窄带 =
@@ -535,6 +551,12 @@ class VisualBackend:
         # 消息发送方式：background（默认：文字 WM_CHAR；媒体后台剪贴板定向
         # 粘贴，不置前、粘贴后恢复剪贴板）/ clipboard（旧方案：置前微信 + 剪贴板粘贴）
         self.send_mode = "background"
+        # 操作区域高亮（纯视觉提示）：总开关由 bot 在 _connect_wx 按配置写入
+        # （配置默认开，见 config_store.AI_DEFAULTS）；后端自身初值 False，
+        # 避免直接实例化（测试/工具）时弹出叠加层。overlay_foreground_only =
+        # 仅微信在前台时显示。
+        self.overlay_enabled = False
+        self.overlay_foreground_only = True
         self._session_coords: dict[str, tuple[int, int]] = {}  # 会话名 → 屏幕中心点
         self._current_chat: str | None = None  # 当前选中的会话（微信 toggle 行为：已选中再点会取消）
         self._current_title: str | None = None  # 当前会话标题（read_title 权威名称）
@@ -565,6 +587,16 @@ class VisualBackend:
         输入面板上沿一起上移，不会把输入框算进聊天记录。无尺寸（测试桩 /
         connect 之前）用标定窗口 WINDOW_SIZE，与改前完全一致。
         """
+        if not size:
+            # 未显式给尺寸：已连接时取当前窗口矩形（真实物理尺寸），构造期/
+            # 测试桩（无句柄）才回退标定窗口 WINDOW_SIZE
+            try:
+                hwnd = getattr(self, "_hwnd", None)
+                rect = window_rect(hwnd) if hwnd else None
+                if rect:
+                    size = (rect[2], rect[3])
+            except Exception:
+                size = None
         w, h = size if size else target_window_size(None)
         self._session_region, self._message_region, self._title_region = \
             regions_for_window(w, h, active_scale(),
@@ -585,15 +617,22 @@ class VisualBackend:
         if key == self._boundary_key:
             return
         bx = detect_boundary_x(shot)
+        prev_bx = self._boundary_x
         self._boundary_key = key
-        if bx == self._boundary_x:
-            return
         self._boundary_x = bx
+        # 尺寸或缩放档位变了就必须按新键重算三区域（旧实现 bx == 旧值——
+        # 尤其两者都是 None——时提前 return，换分辨率/缩放后三区域仍停在
+        # 旧窗口尺寸 × 旧档位算出的比例，识别与高亮一起错位）
         self._apply_regions(shot.size)
-        if bx is not None:
-            logger.info(f"[分界] 实测会话|聊天分界列 x={bx}"
-                        f"（窗口 {shot.size[0]}x{shot.size[1]}，"
-                        f"{active_scale()}% 档）")
+        if bx != prev_bx:
+            if bx is not None:
+                logger.info(f"[分界] 实测会话|聊天分界列 x={bx}"
+                            f"（窗口 {shot.size[0]}x{shot.size[1]}，"
+                            f"{active_scale()}% 档）")
+            elif prev_bx is not None:
+                logger.info(f"[分界] 空谷扫描未命中，回退静态锚"
+                            f"（窗口 {shot.size[0]}x{shot.size[1]}，"
+                            f"{active_scale()}% 档）")
 
     # ---- 强制窗口几何（尺寸强制 + 出屏救援；位置不钉死）----
 
@@ -1134,6 +1173,345 @@ class VisualBackend:
             logger.debug(f"[未读] 红圈屏幕 ({bcx},{bcy}) → 条目（名字稍后由标题区给出）")
             yield (bcx, bcy)
 
+    # ---------- 操作区域高亮（纯视觉提示，见 xiaoli_app.overlay） ----------
+
+    def _ov_show(self, key, rects, ttl=None, force=False):
+        """显示一个高亮阶段。关闭/空矩形/异常一律静默——视觉提示绝不能
+        影响点击、输入与识别主流程。stub 直构（未走 __init__）默认关，
+        避免测试桩触发真窗口。"""
+        if not force and not getattr(self, "overlay_enabled", False):
+            return
+        rs = [r for r in (rects or []) if r]
+        if not rs:
+            return
+        try:
+            from xiaoli_app import overlay as _overlay
+            _overlay.show(
+                key, rs, ttl=ttl, force=bool(force),
+                owner_hwnd=self._hwnd,
+                foreground_only=bool(
+                    getattr(self, "overlay_foreground_only", True)))
+        except Exception:
+            pass
+
+    def _ov_hide(self, key):
+        try:
+            from xiaoli_app import overlay as _overlay
+            _overlay.hide(key)
+        except Exception:
+            pass
+
+    def _ov_switch(self, row_y, ttl: float = 1.4, source: str = "name",
+                   row_bbox=None):
+        """切会话高亮：会话列表行 + 标题带（窗口/区域缺失时静默跳过）。
+
+        row_bbox：实测选中行 bbox（屏幕物理矩形，见 _selected_row_bbox）——
+        给了就直接用它当会话行框（与微信绿条逐像素重合）；None 按 source
+        （"name" OCR 名字行中心 / "badge" 红圈中心）反推过渡帧几何。
+        """
+        try:
+            rects = []
+            rr = row_bbox if row_bbox else self._session_row_rect(
+                row_y, source=source)
+            if rr:
+                rects.append(rr)
+            reg = getattr(self, "_title_region", None)
+            if reg:
+                tr = self._region_screen_rect(reg)
+                if tr:
+                    rects.append(tr)
+            self._ov_show("switch", rects, ttl=ttl)
+        except Exception:
+            pass
+
+    def _region_screen_rect(self, region):
+        """三区域相对比例 (l, t, r, b) → 屏幕物理矩形 (l, t, r, b)。"""
+        try:
+            rect = window_rect(self._hwnd)
+            if not rect or not region:
+                return None
+            win_l, win_t, w, h = rect
+            if w <= 0 or h <= 0:
+                return None
+            l = win_l + int(w * region[0])
+            t = win_t + int(h * region[1])
+            r = win_l + int(w * region[2])
+            b = win_t + int(h * region[3])
+            if r - l < 2 or b - t < 2:
+                return None
+            return (l, t, r, b)
+        except Exception:
+            return None
+
+    def _input_panel_rect(self):
+        """整个输入面板的屏幕矩形（横向 = 消息区，纵向 = 窗口底-267k ~ -39k）。"""
+        try:
+            rect = window_rect(self._hwnd)
+            if not rect:
+                return None
+            win_l, win_t, w, h = rect
+            if w <= 0 or h <= 0:
+                return None
+            mr = getattr(self, "_message_region", None)
+            if not mr:
+                return None
+            l = win_l + int(w * mr[0])
+            r = win_l + int(w * mr[2])
+            top = win_t + h - _pxr(_INPUT_PANEL_TOP_FROM_BOTTOM)
+            bot = win_t + h - _pxr(_INPUT_PANEL_BOTTOM_FROM_BOTTOM)
+            if r - l < 2 or bot - top < 2:
+                return None
+            return (l, top, r, bot)
+        except Exception:
+            return None
+
+    def _input_focus_rect(self):
+        """输入框聚焦点矩形（_input_box_rect 的 (l,t,w,h) → (l,t,r,b)）。"""
+        try:
+            box = self._input_box_rect()
+        except Exception:
+            box = None
+        if not box:
+            return None
+        l, t, w, h = box
+        return (l, t, l + w, t + h)
+
+    def _session_row_rect(self, row_y, source: str = "name"):
+        """会话列表某一行的屏幕矩形（横向 = 会话区，纵向按锚点 y 与来源反推）。
+
+        source="name"：锚点 = OCR 名字行中心（行顶+40k，历史口径）；
+        source="badge"：锚点 = 红圈中心（行顶+22k）——两种来源的行顶偏移
+        不同（旧实现一律按 name 反推，红圈路径必整体上移约 18k）。行高统一
+        113k。本方法只用于点击瞬间的过渡帧与实测失败时的回退；首选是
+        _selected_row_bbox 按选中高亮色实测绿条 bbox。
+        """
+        try:
+            rect = window_rect(self._hwnd)
+            if not rect:
+                return None
+            win_l, win_t, w, h = rect
+            if w <= 0 or h <= 0:
+                return None
+            sr = getattr(self, "_session_region", None)
+            if not sr:
+                return None
+            l = win_l + int(w * sr[0])
+            r = win_l + int(w * sr[2])
+            if source == "badge":
+                top = int(row_y) - _pxr(_SESSION_ROW_TOP_FROM_BADGE)
+                bot = top + _pxr(_SESSION_ROW_HEIGHT)
+            else:
+                top = int(row_y) - _pxr(_SESSION_ROW_TOP_FROM_CLICK)
+                bot = int(row_y) + _pxr(_SESSION_ROW_BOTTOM_FROM_CLICK)
+            if r - l < 2 or bot - top < 2:
+                return None
+            return (l, top, r, bot)
+        except Exception:
+            return None
+
+    def _selected_row_bbox(self, screen_y: int, shot=None):
+        """按选中高亮色实测会话行像素块 bbox（屏幕物理坐标 (l,t,r,b) 或 None）。
+
+        与 _is_row_selected 同一套颜色口径（_accepted_selected_colors，
+        每通道容差 _ROW_COLOR_TOL）：在会话区裁剪里先按「行内命中像素数达
+        阈值」找连续行带，取包含（或最靠近）锚点 screen_y 的那段，再求列
+        范围。与缩放档位、分辨率、压缩布局、点击来源全部无关——框与微信
+        自己的选中行绿条逐像素重合。无命中/异常返回 None（调用方回退几何）。
+        传 shot 可复用调用方刚截的帧（省一次截图）。
+        """
+        try:
+            if shot is None:
+                shot = self._refresh(force=True, foreground=False)
+            if shot is None:
+                return None
+            w, h = shot.size
+            sr = getattr(self, "_session_region", None)
+            if not sr:
+                return None
+            x0 = max(0, int(w * sr[0]))
+            x1 = min(w, int(w * sr[2]))
+            y0 = max(0, int(h * sr[1]))
+            y1 = min(h, int(h * sr[3]))
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                return None
+            win_l, win_t = window_origin(self._hwnd)
+            cy = int(screen_y) - win_t
+            # 锚点上下各留一行高再多 20k：覆盖整行，又不把远处别的绿块算进来
+            half = _pxr(_SESSION_ROW_HEIGHT) + _pxr(20)
+            by0 = max(y0, cy - half)
+            by1 = min(y1, cy + half)
+            if by1 - by0 < 4:
+                return None
+            arr = np.asarray(
+                shot.convert("RGB").crop((x0, by0, x1, by1)),
+                dtype=np.int16)
+            mask = np.zeros(arr.shape[:2], dtype=bool)
+            for col in self._accepted_selected_colors():
+                dif = np.abs(arr - np.array(col, dtype=np.int16))
+                mask |= (dif <= _ROW_COLOR_TOL).all(axis=2)
+            counts = mask.sum(axis=1)
+            min_count = max(4, int((x1 - x0) * 0.25))
+            rows = counts >= min_count
+            if not rows.any():
+                return None
+            runs = []
+            start = None
+            for i, on in enumerate(rows):
+                if on and start is None:
+                    start = i
+                elif not on and start is not None:
+                    runs.append((start, i))
+                    start = None
+            if start is not None:
+                runs.append((start, len(rows)))
+
+            def _dist(run):
+                ra, rb = by0 + run[0], by0 + run[1]
+                if ra <= cy <= rb:
+                    return 0
+                return min(abs(cy - ra), abs(cy - rb))
+
+            r0, r1 = min(runs, key=_dist)
+            if _dist((r0, r1)) > _pxr(40):
+                return None
+            cols = np.where(mask[r0:r1, :].any(axis=0))[0]
+            if len(cols) == 0:
+                return None
+            bx0 = x0 + int(cols[0])
+            bx1 = x0 + int(cols[-1]) + 1
+            top = by0 + r0
+            bot = by0 + r1
+            if bx1 - bx0 < 8 or bot - top < 8:
+                return None
+            return (win_l + bx0, win_t + top, win_l + bx1, win_t + bot)
+        except Exception:
+            return None
+
+    def _ov_switch_refine(self, row_y, shot=None, ttl: float = 1.4,
+                          source: str = "name"):
+        """切换落地后用实测绿条 bbox 刷新 switch 框（拿不到保持过渡帧几何）。
+
+        shot 可传调用方刚截的帧（_is_row_selected / read_title / _refresh
+        已更新 _last_shot），省一次截图；None 时自行截一帧。
+        """
+        try:
+            bbox = self._selected_row_bbox(row_y, shot=shot)
+            if bbox:
+                self._ov_switch(row_y, ttl=ttl, source=source,
+                                row_bbox=bbox)
+                logger.debug(f"[高亮] 切换行实测 bbox={bbox}（锚点 y={row_y}）")
+                return bbox
+        except Exception:
+            pass
+        return None
+
+    def _voice_capsule_rect(self):
+        """语音「松开发送」胶囊检测区（_capsule_green_count 同一区域：窗口
+        底部 y 0.86~0.99h、x 0.5~0.95w）的屏幕矩形。"""
+        try:
+            rect = window_rect(self._hwnd)
+            if not rect:
+                return None
+            win_l, win_t, w, h = rect
+            if w <= 0 or h <= 0:
+                return None
+            return (win_l + int(w * 0.5), win_t + int(h * 0.86),
+                    win_l + int(w * 0.95), win_t + int(h * 0.99))
+        except Exception:
+            return None
+
+    def _blocks_read_rects(self, blocks, shot_w, shot_h):
+        """analyze_blocks 的块列表 → 屏幕矩形（标题带 + 逐块面板/媒体框）。
+
+        块内坐标是消息区裁剪子图的 1x 像素（panel/media 为 (t,b,l,r)，
+        按区域左上角平移回屏幕物理坐标）。"""
+        try:
+            win_l, win_t = window_origin(self._hwnd)
+            mr = self._message_region
+        except Exception:
+            return []
+        ml = win_l + int(shot_w * mr[0])
+        mt = win_t + int(shot_h * mr[1])
+        rects = []
+        try:
+            tr = getattr(self, "_title_region", None)
+            if tr:
+                title = self._region_screen_rect(tr)
+                if title:
+                    rects.append(title)
+        except Exception:
+            pass
+        for b in blocks or []:
+            try:
+                box = None
+                if b.get("kind") == "image" and b.get("media"):
+                    box = b["media"]
+                elif b.get("panel"):
+                    box = b["panel"]
+                elif b.get("media"):
+                    box = b["media"]
+                if box and len(box) == 4:
+                    top, bot, left, right = box
+                else:
+                    top, bot = b["top"], b["bottom"]
+                    left, right = b["left"], b["right"]
+                top, bot, left, right = (int(top), int(bot),
+                                         int(left), int(right))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                continue
+            if right - left < 2 or bot - top < 2:
+                continue
+            rects.append((ml + left, mt + top, ml + right, mt + bot))
+        return rects
+
+    def show_calibration_overlay(self) -> dict:
+        """标定自检（设置页按钮）：把程序认为的工作区全部画出来约 3 秒。
+
+        画出：会话区、标题带、消息区、分界列、整个输入面板与输入框聚焦框。
+        强制显示（不受总开关/仅前台限制——用户点名要看），不修改任何状态。
+        返回 {"ok": bool, "error": str}。"""
+        if self._hwnd is None:
+            return {"ok": False,
+                    "error": "微信窗口未连接（请先启动小漓并连接微信）"}
+        rects = []
+        for reg in (self._session_region, self._title_region,
+                    self._message_region):
+            rr = self._region_screen_rect(reg)
+            if rr:
+                rects.append(rr)
+        panel = self._input_panel_rect()
+        if panel:
+            rects.append(panel)
+        focus = self._input_focus_rect()
+        if focus:
+            rects.append(focus)
+        win = window_rect(self._hwnd)
+        if win:
+            win_l, win_t, w, h = win
+            sr = self._session_region
+            bx = win_l + int(w * sr[2])
+            top = win_t + int(h * sr[1])
+            bot = win_t + int(h * sr[3])
+            if bot - top > 2:
+                rects.append((bx - _pxr(3), top, bx + _pxr(3), bot))
+        if not rects:
+            return {"ok": False, "error": "无法计算窗口区域（微信窗口未连接）"}
+        try:
+            logger.info(
+                f"[高亮] 标定自检：缩放 {active_scale()}%（k={_k():.3f}）"
+                f"窗口 {win} 分界={self._boundary_x} "
+                f"会话区={self._session_region} 消息区={self._message_region} "
+                f"标题带={self._title_region} 矩形={rects}")
+        except Exception:
+            pass
+        try:
+            from xiaoli_app import overlay as _overlay
+            _overlay.show("calibrate", rects, ttl=3.0, force=True,
+                          owner_hwnd=self._hwnd, foreground_only=False)
+        except Exception as e:
+            return {"ok": False, "error": f"高亮叠加层不可用：{e}"}
+        return {"ok": True, "count": len(rects)}
+
     def _click(self, x: int, y: int) -> bool:
         """统一鼠标点击入口（屏幕坐标）：定向投递到微信主窗口，防误点覆盖
         在微信上的通知/弹窗。坐标、等待、复验等既有流程不变，见 win_input。"""
@@ -1149,17 +1527,24 @@ class VisualBackend:
         try:
             # 后台定向点击（PostMessage 直达微信主窗口）：不置前、不抢焦点
             self._click(bcx + _pxr(_BADGE_CLICK_OFFSET_X), bcy)
+            # 过渡帧按红圈锚点几何（行顶 = 红圈中心 - 22k）；选中落地后
+            # 再用实测绿条 bbox 刷新（框与微信选中行逐像素重合）
+            self._ov_switch(bcy, source="badge")
             time.sleep(0.6)     # 等列表选中态与消息区刷新
         except Exception as e:
             logger.warning(f"[未读] 红圈 ({bcx},{bcy}) 点击失败: {e}")
             return False
         if self._selected_row_color is None:
             logger.debug("[未读] 无可比对的选中高亮色，信任本次点击")
+            self._ov_switch_refine(bcy, source="badge")
             return True
         if not self._is_row_selected(bcy):
             logger.warning(
                 f"[未读] 红圈 ({bcx},{bcy}) 点击后选中未转移——放弃该条目，防认错会话")
+            self._ov_hide("switch")
             return False
+        self._ov_switch_refine(bcy, shot=getattr(self, "_last_shot", None),
+                               source="badge")
         return True
 
     def _anchor_badge(self, bcx: int, bcy: int) -> str | None:
@@ -1171,6 +1556,7 @@ class VisualBackend:
         try:
             # 后台定向点击（不置前）
             self._click(bcx + 45, bcy)
+            self._ov_switch(bcy, source="badge")
             time.sleep(0.6)
         except Exception as e:
             logger.warning(f"[锚定] 点击失败: {e}")
@@ -1178,6 +1564,7 @@ class VisualBackend:
         shot = self._refresh(force=True)
         if shot is None:
             return None
+        self._ov_switch_refine(bcy, shot=shot, source="badge")
         w, h = shot.size
         items = ocr_image(shot)
         for it in items:
@@ -1342,6 +1729,8 @@ class VisualBackend:
             # 后台定向点击（PostMessage）：不置前微信，不抢焦点
             logger.info(f"[切换] 点击会话 {chat!r} @({coord[0]},{coord[1]}) force={force} _current_chat={self._current_chat!r}")
             self._click(coord[0], coord[1])
+            # 锚点是 OCR 名字行中心（行顶+40k）
+            self._ov_switch(coord[1], source="name")
             time.sleep(0.5)  # 等待消息区刷新
             # 点击后复验（标题是权威信号）：标题非空却不是目标会话 = 定位
             # 落空（真机：群聊预览行冒充会话名，点进了「某群聊」）。
@@ -1358,7 +1747,12 @@ class VisualBackend:
                 logger.warning(
                     f"[切换] 点击后标题={parsed!r}，目标={chat!r}，落点不符"
                     "（定位误命中）——不认这次切换")
+                self._ov_hide("switch")
                 return False
+            # 标题读到的这一帧就是切过去后的画面：按实测绿条 bbox 刷新框
+            self._ov_switch_refine(coord[1],
+                                   shot=getattr(self, "_last_shot", None),
+                                   source="name")
             self._current_chat = chat
             if title:
                 # 自学习选中高亮：标题确认已选中才采样该条目行背景色，
@@ -1791,6 +2185,9 @@ class VisualBackend:
                 return False
             cx = rect[0] + rect[2] // 2
             cy = rect[1] + rect[3] // 2
+            self._ov_show("input", [self._input_panel_rect(),
+                                    (rect[0], rect[1],
+                                     rect[0] + rect[2], rect[1] + rect[3])])
             self._foreground()  # 点击/键盘输入依赖前台，先置前微信窗口
             self._click(cx, cy)
             time.sleep(0.3)
@@ -1808,6 +2205,8 @@ class VisualBackend:
         except Exception as e:
             logger.error(f"发送失败: {e}")
             return False
+        finally:
+            self._ov_hide("input")
 
     def _send_text_background(self, chat: str, text: str,
                               hold_after_paste: float = 0.0) -> bool:
@@ -1831,6 +2230,9 @@ class VisualBackend:
                 return False
             cx = rect[0] + rect[2] // 2
             cy = rect[1] + rect[3] // 2
+            self._ov_show("input", [self._input_panel_rect(),
+                                    (rect[0], rect[1],
+                                     rect[0] + rect[2], rect[1] + rect[3])])
             # 后台定向点击输入框聚焦（PostMessage → 不抢前台）
             self._click(cx, cy)
             time.sleep(0.3)
@@ -1853,6 +2255,8 @@ class VisualBackend:
         except Exception as e:
             logger.error(f"发送失败: {e}")
             return False
+        finally:
+            self._ov_hide("input")
 
     # 语音发送时序常量（真机标定，蓝本 voice_send_dafeiyu.py）
     _VOICE_PRE_ALT = 1.2   # 按下右 Alt 后等录音启动（含胶囊检测前缓冲）
@@ -1909,6 +2313,11 @@ class VisualBackend:
             if not rect:
                 logger.warning("[语音] 无法定位输入框，中止")
                 return False
+            self._ov_show("voice", [
+                self._input_panel_rect(),
+                (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]),
+                self._voice_capsule_rect(),
+            ])
             self._click(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
             time.sleep(0.5)
             if not alt_down(right=True):
@@ -1926,6 +2335,7 @@ class VisualBackend:
             logger.info(f"🎤 [语音] 已发送给 {chat!r}（{dur:.1f}s）")
             return True
         finally:
+            self._ov_hide("voice")
             ch.restore_default_capture(orig)
 
     def clear_unread_by_avatar_click(self, win: dict | None = None) -> bool:
@@ -1984,7 +2394,13 @@ class VisualBackend:
         pt = win_input.client_point(self._hwnd, win_l + x_px, win_t + y_px)
         if pt is None:
             return False
-        return bool(win_input.post_click(self._hwnd, pt[0], pt[1]))
+        ok = bool(win_input.post_click(self._hwnd, pt[0], pt[1]))
+        if ok:
+            hx, hy = win_l + x_px, win_t + y_px
+            half = _pxr(26)
+            self._ov_show("click", [(hx - half, hy - half,
+                                     hx + half, hy + half)], ttl=0.9)
+        return ok
 
     def mark_session_read_foreground(self) -> bool:
         """旧方案（剪贴板发送模式）：置前微信 + 真实点击输入框清红圈。
@@ -2004,6 +2420,10 @@ class VisualBackend:
             self._foreground()
             from .visual_win32 import per_monitor_dpi_context
             import pyautogui
+            self._ov_show("input", [self._input_panel_rect(),
+                                    (rect[0], rect[1],
+                                     rect[0] + rect[2], rect[1] + rect[3])],
+                          ttl=0.9)
             with per_monitor_dpi_context():
                 pyautogui.click(cx, cy)
             time.sleep(0.3)
@@ -2028,6 +2448,10 @@ class VisualBackend:
                 return False
             cx = rect[0] + rect[2] // 2
             cy = rect[1] + rect[3] // 2
+            self._ov_show("input", [self._input_panel_rect(),
+                                    (rect[0], rect[1],
+                                     rect[0] + rect[2], rect[1] + rect[3])],
+                          ttl=0.9)
             # 后台定向点击输入框（不置前）
             self._click(cx, cy)
             time.sleep(0.3)
@@ -2248,6 +2672,16 @@ class VisualBackend:
             info = analyze_blocks(region, colors, bot_tops, other_tops,
                                   skip_bot=skip_bot)
             blocks = info["blocks"]
+            # 操作区域高亮：本轮新消息块 + 标题带（读取阶段，ttl 覆盖随后的
+            # 联合 OCR）；read 取代 switch，避免两个阶段叠框。
+            try:
+                if blocks:
+                    self._ov_show("read",
+                                  self._blocks_read_rects(blocks, w, h),
+                                  ttl=1.5)
+                    self._ov_hide("switch")
+            except Exception:
+                pass
             return {
                 "bot_bottom": info["region_top"],
                 "other_first_top": info["region_top"],
@@ -2307,8 +2741,61 @@ class VisualBackend:
 
     def close(self) -> None:
         self._closed = True
+        try:
+            from xiaoli_app import overlay as _overlay
+            _overlay.clear()
+        except Exception:
+            pass
         self._hwnd = None
         self._last_shot = None
+
+
+# ---------- 操作区域自检（设置页标定按钮 / 首页缩放重新检查 / 首启引导共用） ----------
+
+def show_selfcheck_calibration(hwnd=None) -> dict:
+    """区域自检：微信置前 → 窗口钉回工作区右半屏尺寸 → 刷新缩放/分界 → 高亮标定 6 框约 3 秒。
+
+    与运行时 enforce_window_geometry 同一套窗口规则（只钉尺寸、位置不挪，
+    部分移出屏幕才拉回；最小化先恢复）；不依赖后端已连接——引擎未初始化
+    / 首启引导同样可用。返回 {ok, count, scale, window, error}。
+    """
+    try:
+        hwnd = hwnd or find_wechat_window()
+        if not hwnd:
+            return {"ok": False, "error": "未找到微信主窗口，请先打开并登录微信"}
+        ensure_window_visible(hwnd)  # 最小化先恢复（最小化时窗口矩形是任务栏占位）
+        b = VisualBackend()
+        b._hwnd = hwnd
+        # 尺寸强制 + 实时缩放档位写入口径表（enforce 内部按工作区右半屏收口）
+        b.enforce_window_geometry(force=True)
+        # 微信置前（与语音/媒体链路同一套解前台锁逻辑）
+        try:
+            b._foreground()
+        except Exception:
+            pass
+        # 等微信重排/重绘后截一帧实测分界、按新尺寸与档位重算三区域
+        time.sleep(0.3)
+        try:
+            shot = capture_window(hwnd)
+            if shot is not None:
+                b._last_shot = shot
+                b._measure_boundary(shot)
+        except Exception:
+            pass
+        r = b.show_calibration_overlay()
+        if not r.get("ok"):
+            return r
+        win = window_rect(hwnd)
+        out = dict(r)
+        out.update({
+            "scale": active_scale(),
+            "window": [win[2], win[3]] if win else None,
+        })
+        logger.info(
+            f"[高亮] 区域自检完成：缩放 {out['scale']}% 窗口 {out['window']}")
+        return out
+    except Exception as e:
+        return {"ok": False, "error": f"区域自检失败：{e}"}
 
 
 def register():
@@ -2322,5 +2809,5 @@ def register():
 __all__ = [
     "VisualBackend", "register", "capture_window", "ocr_image",
     "region_changed", "find_wechat_window", "monitor_dpi_scale",
-    "detect_quote_line",
+    "detect_quote_line", "show_selfcheck_calibration",
 ]

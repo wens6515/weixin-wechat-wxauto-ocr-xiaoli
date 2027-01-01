@@ -239,6 +239,11 @@ AI_DEFAULTS = {
     # 对话框，不置前微信、不碰剪贴板；clipboard（旧方案）= 置前微信 +
     # 剪贴板粘贴（文本/图片/表情包/文件同旧行为）。设置页可切换。
     "send_mode": "background",
+    # 操作区域高亮（纯视觉提示，默认开）：程序读取消息 / 输入发送时用淡蓝
+    # 光晕框出它正在操作的区域（消息块 / 输入面板 / 标题带等），不影响识别
+    # 与点击；overlay_foreground_only = 仅当微信在前台时显示（不打扰）。
+    "overlay_enabled": True,
+    "overlay_foreground_only": True,
     # 微信窗口尺寸/画面标定两项用户设置已撤回：程序既不移动也不调整微信
     # 窗口，三区域恒用内置标定常量（见 wx_backend.visual_regions）。旧配置
     # 里的 wechat_window_size / wechat_window_rect 在加载时静默丢弃。
